@@ -8,7 +8,9 @@ import win32com.client
 from materials import Material, TEMPLATES_DIR, format_qty
 
 TEMPLATE = TEMPLATES_DIR / "отчет_о_работе.doc"
+PERFORMERS_FILE = TEMPLATES_DIR / "исполнители.txt"
 PLACEHOLDER_AFTER = "использованы материалы:"
+PERFORMER_PLACEHOLDER = "{{исполнитель}}"
 ATTACHMENT_NOTE = "Список использованных материалов прилагается."
 
 # Константы Word
@@ -24,8 +26,25 @@ class ReportError(Exception):
     pass
 
 
+def load_performers() -> list[str]:
+    """Фамилии и инициалы исполнителей — по одному в строке файла шаблоны/исполнители.txt."""
+    if not PERFORMERS_FILE.is_file():
+        return []
+    raw = PERFORMERS_FILE.read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1251")  # файл сохранён «Блокнотом» в ANSI
+    names = []
+    for line in text.splitlines():
+        name = " ".join(line.split())
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
 def build_report(out_path: str | Path, reason: str, materials: list[Material],
-                 pdf_copy: str | Path | None = None) -> None:
+                 performer: str = "", pdf_copy: str | Path | None = None) -> None:
     """Копирует шаблон в out_path и заполняет его. Шрифты берутся из шаблона."""
     out_path = Path(out_path)
     if not TEMPLATE.is_file():
@@ -45,6 +64,7 @@ def build_report(out_path: str | Path, reason: str, materials: list[Material],
         doc = word.Documents.Open(str(out_path), False, False, False)
         _fill_reason(doc, reason)
         _append_materials_page(doc, materials)
+        _replace_all(doc, PERFORMER_PLACEHOLDER, performer)  # и на второй странице тоже
         doc.Save()
         if pdf_copy:
             doc.ExportAsFixedFormat(str(pdf_copy), WD_FORMAT_PDF)
@@ -54,6 +74,19 @@ def build_report(out_path: str | Path, reason: str, materials: list[Material],
         if word is not None:
             word.Quit()
         pythoncom.CoUninitialize()
+
+
+def _replace_all(doc, find: str, replace: str) -> None:
+    """Заменяет текст во всём документе, сохраняя форматирование."""
+    while True:
+        rng = doc.Content
+        f = rng.Find
+        f.ClearFormatting()
+        f.MatchCase = False
+        f.MatchWildcards = False
+        if not f.Execute(find):
+            break
+        rng.Text = replace  # rng сузился до найденного фрагмента
 
 
 def _find_paragraph(doc, text: str):

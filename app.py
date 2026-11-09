@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox, ttk
 import pymupdf
 
 from materials import WORK_TYPES, Material, catalog, default_materials, format_qty
-from report import ReportError, build_report
+from report import PERFORMERS_FILE, ReportError, build_report, load_performers
 from request_parser import FIELDS, parse_request
 
 APP_DIR = Path(__file__).resolve().parent
@@ -27,6 +27,7 @@ class Request:
     work_type: str = DEFAULT_WORK_TYPE
     materials: list[Material] = field(default_factory=list)
     materials_edited: bool = False
+    performer: str = ""
     saved: bool = False
 
     @property
@@ -50,6 +51,8 @@ class App(tk.Tk):
         self.results: queue.Queue = queue.Queue()
         self._loading_form = False
         self.catalog: list[Material] = catalog()
+        self.performers: list[str] = load_performers()
+        self.last_performer = self.performers[0] if len(self.performers) == 1 else ""
 
         self._build_ui()
         threading.Thread(target=self._worker, daemon=True).start()
@@ -152,6 +155,19 @@ class App(tk.Tk):
         self._set_form_state("disabled")
 
     def _build_materials_tab(self, tab: ttk.Frame) -> None:
+        who = ttk.Frame(tab)
+        who.pack(fill="x", pady=(0, 8))
+        ttk.Label(who, text="Исполнитель:", style="Field.TLabel").pack(side="left")
+        self.performer = tk.StringVar()
+        self.performer_combo = ttk.Combobox(who, textvariable=self.performer, width=30,
+                                            values=self.performers)
+        self.performer_combo.pack(side="left", padx=(10, 0))
+        self.performer.trace_add("write", lambda *_: self._on_performer())
+        if not self.performers:
+            ttk.Label(who, foreground="#a05000",
+                      text=f"Нет списка исполнителей (файл шаблоны\\{PERFORMERS_FILE.name})"
+                      ).pack(side="left", padx=10)
+
         top = ttk.Frame(tab)
         top.pack(fill="x")
         ttk.Label(top, text="Вид работ:", style="Field.TLabel").pack(side="left")
@@ -190,7 +206,7 @@ class App(tk.Tk):
             w.configure(state=state)
         for w in getattr(self, "work_buttons", []) + [
                 getattr(self, "reset_btn", None), getattr(self, "add_btn", None),
-                getattr(self, "add_combo", None)]:
+                getattr(self, "add_combo", None), getattr(self, "performer_combo", None)]:
             if w is not None:
                 w.configure(state=state)
 
@@ -226,10 +242,20 @@ class App(tk.Tk):
             else:
                 w.var.set(value)
         self.work_type.set(req.work_type if req else DEFAULT_WORK_TYPE)
+        self.performer.set(req.performer if req else "")
         self._render_materials()
         if not req:
             self._set_form_state("disabled")
         self._loading_form = False
+
+    def _on_performer(self) -> None:
+        if self._loading_form or not self.current:
+            return
+        name = " ".join(self.performer.get().split())
+        if name != self.current.performer:
+            self.current.performer = name
+            self.last_performer = name
+            self._mark_dirty()
 
     # ---------- материалы ----------
     def _on_work_type(self) -> None:
@@ -390,7 +416,8 @@ class App(tk.Tk):
             path = Path(p)
             if any(r.pdf_path == path for r in self.requests):
                 continue
-            req = Request(path, materials=default_materials(DEFAULT_WORK_TYPE))
+            req = Request(path, materials=default_materials(DEFAULT_WORK_TYPE),
+                          performer=self.last_performer)
             self.requests.append(req)
             self._enqueue(req)
         self._refresh_list()
@@ -464,6 +491,11 @@ class App(tk.Tk):
         if not req or not req.data:
             messagebox.showinfo("Отчёт", "Сначала добавьте и выберите заявку.")
             return
+        if not req.performer:
+            messagebox.showinfo("Отчёт", "Выберите исполнителя на вкладке «Работы и материалы».")
+            self.tabs.select(1)
+            self.performer_combo.focus_set()
+            return
         used = [replace(m) for m in req.materials if m.qty > 0]
         if not used and not messagebox.askyesno(
                 "Отчёт", "Список материалов пуст. Сформировать отчёт без материалов?"):
@@ -477,7 +509,7 @@ class App(tk.Tk):
             return
         self.status.set("Отчёт: формирование…")
         self.jobs.put(("report", {"out_path": out, "reason": req.data.get("reason", ""),
-                                  "materials": used}))
+                                  "materials": used, "performer": req.performer}))
         self._update_status()
 
     def _on_report(self, payload: dict, error) -> None:
@@ -502,6 +534,7 @@ class App(tk.Tk):
             "source_pdf": str(req.pdf_path),
             "fields": req.data,
             "work_type": req.work_type,
+            "performer": req.performer,
             "materials": [asdict(m) for m in req.materials],
         }
         out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
