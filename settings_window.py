@@ -1,11 +1,12 @@
 """Окна «Настройки» (стандартные перечни материалов) и «Переменные шаблонов»."""
+import os
 import tkinter as tk
 from dataclasses import replace
 from tkinter import messagebox, ttk
 
 from materials import (WAREHOUSE_FILE, WORK_TYPES, Material, code_key, default_materials,
                        format_qty, save_default_materials)
-from templating import READY_DIR, variables_help
+from templating import READY_DIR, variables_help, write_instruction
 
 
 class SettingsWindow(tk.Toplevel):
@@ -41,7 +42,7 @@ class SettingsWindow(tk.Toplevel):
 
         bottom = ttk.Frame(self, padding=(10, 8))
         bottom.pack(fill="x", side="bottom")
-        ttk.Button(bottom, text="Перечитать склад и исполнителей",
+        ttk.Button(bottom, text="Перечитать склад, исполнителей и автомобили",
                    command=self._reload).pack(side="left")
         ttk.Button(bottom, text="Отмена", command=self._cancel).pack(side="right")
         ttk.Button(bottom, text="Сохранить", command=self._save).pack(side="right", padx=6)
@@ -261,3 +262,15 @@ class VariablesWindow(tk.Toplevel):
                 self.clipboard_append(tree.item(sel[0], "values")[0])
                 self.title(f"Скопировано: {tree.item(sel[0], 'values')[0]}")
         tree.bind("<Double-1>", copy)
+
+        def save():
+            try:
+                path = write_instruction(examples=app.example_values())
+            except OSError as e:
+                messagebox.showerror("Инструкция", f"Не удалось сохранить:\n{e}", parent=self)
+                return
+            if messagebox.askyesno("Инструкция", f"Сохранено:\n{path}\n\nОткрыть?",
+                                   parent=self):
+                os.startfile(path)
+        ttk.Button(frame, text="Сохранить инструкцию в файл", command=save).pack(
+            anchor="e", pady=(8, 0))

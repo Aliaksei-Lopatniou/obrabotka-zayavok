@@ -29,7 +29,7 @@ FIELDS: list[Field] = [
     Field("attachment", "Приложение: СТС; серийный № РЭС; позывной", True),
     Field("applicant_position", "Должность лица, подавшего заявку"),
     Field("applicant_name", "Имя, отчество лица, подавшего заявку"),
-    Field("applicant_surname", "Фамилия исполнителя письма"),
+    Field("applicant_surname", "Фамилия составителя письма (внизу заявки)"),
     Field("applicant_phone", "Контактный телефон заявителя"),
     Field("email", "E-mail"),
     Field("contact_name", "Контактное лицо в подразделении"),

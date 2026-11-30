@@ -12,6 +12,7 @@ import pymupdf
 
 from materials import (WORK_TYPES, Material, MaterialsError, catalog, code_key,
                        default_materials, format_qty, load_warehouse)
+from cars import CARS_XLSX, Car, load_cars
 from performers import PERFORMERS_XLSX, Performer, load_performers
 from report import ReportError, build_report_set
 from request_parser import FIELDS, parse_request
@@ -32,6 +33,7 @@ class Request:
     materials: list[Material] = field(default_factory=list)
     materials_edited: bool = False
     performer: str = ""
+    car: str = ""  # Car.label
     saved: bool = False
 
     @property
@@ -57,8 +59,10 @@ class App(tk.Tk):
         self.warehouse: list[Material] = []
         self.catalog: list[Material] = []
         self.performers: list[Performer] = []
+        self.cars: list[Car] = []
         self._source_errors = self._load_sources()
         self.last_performer = self.performers[0].fio if len(self.performers) == 1 else ""
+        self.last_car = self.cars[0].label if len(self.cars) == 1 else ""
 
         self._build_ui()
         threading.Thread(target=self._worker, daemon=True).start()
@@ -81,26 +85,48 @@ class App(tk.Tk):
         except OSError as e:
             self.performers = []
             errors.append(f"Исполнители: {e}")
+        try:
+            self.cars = load_cars()
+        except OSError as e:
+            self.cars = []
+            errors.append(f"Автомобили: {e}")
         return errors
 
     def reload_sources(self) -> None:
         errors = self._load_sources()
         self.performer_combo.configure(values=[p.fio for p in self.performers])
+        self.car_combo.configure(values=[c.label for c in self.cars])
         self._update_performer_hint()
+        self._update_car_hint()
         self._filter_catalog()
         self.status.set(f"Склад: {len(self.warehouse)} позиций, "
-                        f"исполнителей: {len(self.performers)}")
+                        f"исполнителей: {len(self.performers)}, автомобилей: {len(self.cars)}")
         if errors:
             messagebox.showwarning("Справочники", "\n\n".join(errors))
 
     def _performer(self, fio: str) -> Performer | None:
         return next((p for p in self.performers if p.fio == fio), None)
 
+    def _car(self, label: str) -> Car | None:
+        """Автомобиль из списка; вписанный вручную текст — как название без номера."""
+        label = " ".join(label.split())
+        if not label:
+            return None
+        return next((c for c in self.cars if c.label == label), None) or Car(label)
+
     def open_settings(self) -> None:
         SettingsWindow(self)
 
     def open_variables(self) -> None:
         VariablesWindow(self)
+
+    def example_values(self) -> dict[str, str]:
+        """Значения переменных по выбранной заявке — примеры для инструкции."""
+        req = self.current
+        if req is None or not req.data:
+            return {}
+        return build_values(req.data, self._performer(req.performer) or Performer(req.performer),
+                            req.work_type, self._car(req.car))
 
     # ---------- интерфейс ----------
     def _build_ui(self) -> None:
@@ -214,6 +240,19 @@ class App(tk.Tk):
         self.performer_hint_label.pack(side="left", padx=10)
         self._update_performer_hint()
 
+        car_row = ttk.Frame(tab)
+        car_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(car_row, text="Автомобиль:", style="Field.TLabel").pack(side="left")
+        self.car = tk.StringVar()
+        self.car_combo = ttk.Combobox(car_row, textvariable=self.car, width=30,
+                                      values=[c.label for c in self.cars])
+        self.car_combo.pack(side="left", padx=(10, 0))
+        self.car.trace_add("write", lambda *_: self._on_car())
+        self.car_hint = tk.StringVar()
+        self.car_hint_label = ttk.Label(car_row, textvariable=self.car_hint)
+        self.car_hint_label.pack(side="left", padx=10)
+        self._update_car_hint()
+
         top = ttk.Frame(tab)
         top.pack(fill="x")
         ttk.Label(top, text="Вид работ:", style="Field.TLabel").pack(side="left")
@@ -255,7 +294,8 @@ class App(tk.Tk):
             w.configure(state=state)
         for w in getattr(self, "work_buttons", []) + [
                 getattr(self, "reset_btn", None), getattr(self, "add_btn", None),
-                getattr(self, "add_combo", None), getattr(self, "performer_combo", None)]:
+                getattr(self, "add_combo", None), getattr(self, "performer_combo", None),
+                getattr(self, "car_combo", None)]:
             if w is not None:
                 w.configure(state=state)
 
@@ -292,6 +332,7 @@ class App(tk.Tk):
                 w.var.set(value)
         self.work_type.set(req.work_type if req else DEFAULT_WORK_TYPE)
         self.performer.set(req.performer if req else "")
+        self.car.set(req.car if req else "")
         self._render_materials()
         if not req:
             self._set_form_state("disabled")
@@ -322,6 +363,27 @@ class App(tk.Tk):
             self.performer_hint_label.configure(foreground="#a05000")
         else:
             self.performer_hint.set("")
+
+    def _on_car(self) -> None:
+        self._update_car_hint()
+        if self._loading_form or not self.current:
+            return
+        label = " ".join(self.car.get().split())
+        if label != self.current.car:
+            self.current.car = label
+            self.last_car = label
+            self._mark_dirty()
+
+    def _update_car_hint(self) -> None:
+        label = " ".join(self.car.get().split())
+        if not self.cars:
+            self.car_hint.set(f"Нет списка автомобилей (файл шаблоны\\{CARS_XLSX.name})")
+            self.car_hint_label.configure(foreground="#a05000")
+        elif label and not any(c.label == label for c in self.cars):
+            self.car_hint.set("нет в списке — подставится как название, без номера")
+            self.car_hint_label.configure(foreground="#a05000")
+        else:
+            self.car_hint.set("")
 
     # ---------- материалы ----------
     def _on_work_type(self) -> None:
@@ -495,7 +557,7 @@ class App(tk.Tk):
             if any(r.pdf_path == path for r in self.requests):
                 continue
             req = Request(path, materials=default_materials(DEFAULT_WORK_TYPE, self.warehouse),
-                          performer=self.last_performer)
+                          performer=self.last_performer, car=self.last_car)
             self.requests.append(req)
             self._enqueue(req)
         self._refresh_list()
@@ -573,7 +635,13 @@ class App(tk.Tk):
             self.tabs.select(1)
             self.performer_combo.focus_set()
             return
-        used = [replace(m) for m in req.materials if m.qty > 0]
+        if not req.car and not messagebox.askyesno(
+                "Отчёт", "Автомобиль не выбран — переменные {%автомобиль…%} останутся пустыми.\n"
+                         "Сформировать отчёт без автомобиля?"):
+            self.tabs.select(1)
+            self.car_combo.focus_set()
+            return
+        used =[replace(m) for m in req.materials if m.qty > 0]
         if not used and not messagebox.askyesno(
                 "Отчёт", "Список материалов пуст. Сформировать отчёт без материалов?"):
             return
@@ -587,7 +655,7 @@ class App(tk.Tk):
                 "Отчёт", f"Папка уже есть:\n{out_dir}\n\nПерезаписать документы в ней?"):
             return
         values = build_values(req.data, self._performer(req.performer) or Performer(req.performer),
-                              req.work_type)
+                              req.work_type, self._car(req.car))
         self.status.set("Отчёт: формирование…")
         self.jobs.put(("report", {"out_dir": out_dir, "reason": req.data.get("reason", ""),
                                   "materials": used, "values": values}))
@@ -623,6 +691,7 @@ class App(tk.Tk):
             "fields": req.data,
             "work_type": req.work_type,
             "performer": req.performer,
+            "car": req.car,
             "materials": [asdict(m) for m in req.materials],
         }
         out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
