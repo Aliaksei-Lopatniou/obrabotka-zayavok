@@ -1,5 +1,6 @@
 """Распознавание текста скана PDF встроенным OCR Windows (русский язык)."""
 import asyncio
+import concurrent.futures
 from dataclasses import dataclass
 
 import cv2
@@ -41,8 +42,18 @@ class OcrPage:
         crop = cv2.resize(self.image[y0:y1, x0:x1], None, fx=zoom, fy=zoom,
                           interpolation=cv2.INTER_CUBIC)
         crop = cv2.copyMakeBorder(crop, 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=255)
-        lines = asyncio.run(_ocr_png(cv2.imencode(".png", crop)[1].tobytes(), lang))
+        lines = _run_ocr(cv2.imencode(".png", crop)[1].tobytes(), lang)
         return " ".join(l.text for l in lines)
+
+
+_OCR_THREAD = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr")
+
+
+def _run_ocr(png: bytes, lang: str) -> list[OcrLine]:
+    """OCR Windows (WinRT) зависает в потоке, где COM уже инициализирован как STA
+    (pythoncom для Word/Excel): ответ асинхронной операции некому доставить.
+    Поэтому распознаём всегда в отдельном потоке, где COM не трогают."""
+    return _OCR_THREAD.submit(asyncio.run, _ocr_png(png, lang)).result()
 
 
 async def _ocr_png(png: bytes, lang: str) -> list[OcrLine]:
@@ -104,7 +115,7 @@ def ocr_pdf(path: str, lang: str = "ru") -> list[OcrPage]:
         for page in doc:
             img = remove_table_lines(render_page(page))
             png = cv2.imencode(".png", img)[1].tobytes()
-            lines = asyncio.run(_ocr_png(png, lang))
+            lines = _run_ocr(png, lang)
             pages.append(OcrPage(lines, img.shape[1], img.shape[0], img))
     return pages
 
