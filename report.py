@@ -1,16 +1,21 @@
-"""Формирование «Отчёта о выполненной работе» (.doc) по шаблону через Microsoft Word."""
+"""Формирование комплекта отчётных документов по шаблонам.
+
+* «Отчёт о выполненной работе» — причина вызова + вторая страница с таблицей материалов.
+  Шаблон: шаблоны/готовый отчет/отчет_о_работе.doc(x), иначе шаблоны/отчет_о_работе.doc.
+* Остальные файлы папки «шаблоны/готовый отчет» копируются с подстановкой переменных {%…%}.
+"""
 import shutil
 from pathlib import Path
 
-import pythoncom
-import win32com.client
-
 from materials import Material, TEMPLATES_DIR, format_qty
+from templating import (READY_DIR, WORD_EXT, Office, RenderResult, render_file,
+                        replace_in_word, template_files)
 
 TEMPLATE = TEMPLATES_DIR / "отчет_о_работе.doc"
-PERFORMERS_FILE = TEMPLATES_DIR / "исполнители.txt"
+MAIN_STEM = "отчет_о_работе"
+MAIN_OUT_STEM = "отчет_о_выполненной_работе"
 PLACEHOLDER_AFTER = "использованы материалы:"
-PERFORMER_PLACEHOLDER = "{{исполнитель}}"
+LEGACY_PERFORMER = "{{исполнитель}}"  # старая метка, равна {%исполнитель_фио%}
 ATTACHMENT_NOTE = "Список использованных материалов прилагается."
 
 # Константы Word
@@ -26,54 +31,60 @@ class ReportError(Exception):
     pass
 
 
-def load_performers() -> list[str]:
-    """Фамилии и инициалы исполнителей — по одному в строке файла шаблоны/исполнители.txt."""
-    if not PERFORMERS_FILE.is_file():
-        return []
-    raw = PERFORMERS_FILE.read_bytes()
-    try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = raw.decode("cp1251")  # файл сохранён «Блокнотом» в ANSI
-    names = []
-    for line in text.splitlines():
-        name = " ".join(line.split())
-        if name and name not in names:
-            names.append(name)
-    return names
+def _is_main_template(p: Path) -> bool:
+    return p.suffix.lower() in WORD_EXT and p.stem.lower().startswith(MAIN_STEM)
 
 
-def build_report(out_path: str | Path, reason: str, materials: list[Material],
-                 performer: str = "", pdf_copy: str | Path | None = None) -> None:
-    """Копирует шаблон в out_path и заполняет его. Шрифты берутся из шаблона."""
-    out_path = Path(out_path)
-    if not TEMPLATE.is_file():
-        raise ReportError(f"Не найден шаблон отчёта: {TEMPLATE}")
+def build_report_set(out_dir: str | Path, reason: str, materials: list[Material],
+                     values: dict[str, str], pdf_copy: str | Path | None = None) -> RenderResult:
+    """Создаёт в out_dir все документы отчёта. Возвращает список файлов и
+    неизвестные переменные по файлам (опечатки в шаблонах)."""
+    out_dir = Path(out_dir)
+    files = template_files(READY_DIR)
+    main = next((p for p in files if _is_main_template(p)), None)
+    if main is None and TEMPLATE.is_file():
+        main = TEMPLATE
+    others = [p for p in files if p != main]
+    if main is None and not others:
+        raise ReportError(f"Нет шаблонов: ни папки «{READY_DIR}», ни файла {TEMPLATE.name}.")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result = RenderResult()
+    with Office() as office:
+        if main is not None:
+            dst = out_dir / f"{MAIN_OUT_STEM}{main.suffix}"
+            _copy(main, dst)
+            doc = office.word.Documents.Open(str(dst), False, False, False)
+            try:
+                _fill_reason(doc, reason)
+                _append_materials_page(doc, materials)
+                _replace_all(doc, LEGACY_PERFORMER, values.get("исполнитель_фио", ""))
+                unknown = replace_in_word(doc, values)
+                doc.Save()
+                if pdf_copy:
+                    doc.ExportAsFixedFormat(str(pdf_copy), WD_FORMAT_PDF)
+            finally:
+                doc.Close(False)
+            result.files.append(dst)
+            if unknown:
+                result.unknown[dst.name] = unknown
+
+        for src in others:
+            dst = out_dir / src.relative_to(READY_DIR)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            _copy(src, dst)
+            unknown = render_file(office, src, dst, values)
+            result.files.append(dst)
+            if unknown:
+                result.unknown[str(dst.relative_to(out_dir))] = unknown
+    return result
+
+
+def _copy(src: Path, dst: Path) -> None:
     try:
-        shutil.copyfile(TEMPLATE, out_path)
+        shutil.copyfile(src, dst)
     except PermissionError:
-        raise ReportError(f"Файл занят (открыт в Word?): {out_path}")
-
-    pythoncom.CoInitialize()
-    word = None
-    doc = None
-    try:
-        word = win32com.client.DispatchEx("Word.Application")
-        word.Visible = False
-        word.DisplayAlerts = 0
-        doc = word.Documents.Open(str(out_path), False, False, False)
-        _fill_reason(doc, reason)
-        _append_materials_page(doc, materials)
-        _replace_all(doc, PERFORMER_PLACEHOLDER, performer)  # и на второй странице тоже
-        doc.Save()
-        if pdf_copy:
-            doc.ExportAsFixedFormat(str(pdf_copy), WD_FORMAT_PDF)
-    finally:
-        if doc is not None:
-            doc.Close(False)
-        if word is not None:
-            word.Quit()
-        pythoncom.CoUninitialize()
+        raise ReportError(f"Файл занят (открыт в Word или Excel?):\n{dst}")
 
 
 def _replace_all(doc, find: str, replace: str) -> None:

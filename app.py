@@ -10,9 +10,13 @@ from tkinter import filedialog, messagebox, ttk
 
 import pymupdf
 
-from materials import WORK_TYPES, Material, catalog, default_materials, format_qty
-from report import PERFORMERS_FILE, ReportError, build_report, load_performers
+from materials import (WORK_TYPES, Material, MaterialsError, catalog, code_key,
+                       default_materials, format_qty, load_warehouse)
+from performers import PERFORMERS_XLSX, Performer, load_performers
+from report import ReportError, build_report_set
 from request_parser import FIELDS, parse_request
+from settings_window import SettingsWindow, VariablesWindow
+from templating import build_values
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = APP_DIR / "данные"
@@ -50,13 +54,53 @@ class App(tk.Tk):
         self.jobs: queue.Queue = queue.Queue()
         self.results: queue.Queue = queue.Queue()
         self._loading_form = False
-        self.catalog: list[Material] = catalog()
-        self.performers: list[str] = load_performers()
-        self.last_performer = self.performers[0] if len(self.performers) == 1 else ""
+        self.warehouse: list[Material] = []
+        self.catalog: list[Material] = []
+        self.performers: list[Performer] = []
+        self._source_errors = self._load_sources()
+        self.last_performer = self.performers[0].fio if len(self.performers) == 1 else ""
 
         self._build_ui()
         threading.Thread(target=self._worker, daemon=True).start()
         self.after(200, self._poll_results)
+        if self._source_errors:
+            self.after(300, lambda: messagebox.showwarning(
+                "Справочники", "\n\n".join(self._source_errors)))
+
+    # ---------- справочники: склад и исполнители ----------
+    def _load_sources(self) -> list[str]:
+        errors = []
+        try:
+            self.warehouse = load_warehouse()
+        except (MaterialsError, OSError) as e:
+            self.warehouse = []
+            errors.append(f"Склад: {e}")
+        self.catalog = catalog(self.warehouse)
+        try:
+            self.performers = load_performers()
+        except OSError as e:
+            self.performers = []
+            errors.append(f"Исполнители: {e}")
+        return errors
+
+    def reload_sources(self) -> None:
+        errors = self._load_sources()
+        self.performer_combo.configure(values=[p.fio for p in self.performers])
+        self._update_performer_hint()
+        self._filter_catalog()
+        self.status.set(f"Склад: {len(self.warehouse)} позиций, "
+                        f"исполнителей: {len(self.performers)}")
+        if errors:
+            messagebox.showwarning("Справочники", "\n\n".join(errors))
+
+    def _performer(self, fio: str) -> Performer | None:
+        return next((p for p in self.performers if p.fio == fio), None)
+
+    def open_settings(self) -> None:
+        SettingsWindow(self)
+
+    def open_variables(self) -> None:
+        VariablesWindow(self)
 
     # ---------- интерфейс ----------
     def _build_ui(self) -> None:
@@ -73,6 +117,8 @@ class App(tk.Tk):
         ttk.Button(bar, text="Распознать заново", command=self.reparse_current).pack(side="left")
         ttk.Button(bar, text="Сформировать отчёт…", command=self.make_report).pack(
             side="left", padx=6)
+        ttk.Button(bar, text="Переменные", command=self.open_variables).pack(side="right")
+        ttk.Button(bar, text="Настройки…", command=self.open_settings).pack(side="right", padx=6)
         self.status = tk.StringVar(value="Добавьте PDF-заявку")
         ttk.Label(bar, textvariable=self.status, foreground="#555").pack(side="left", padx=16)
         self.progress = ttk.Progressbar(bar, mode="indeterminate", length=160)
@@ -160,13 +206,13 @@ class App(tk.Tk):
         ttk.Label(who, text="Исполнитель:", style="Field.TLabel").pack(side="left")
         self.performer = tk.StringVar()
         self.performer_combo = ttk.Combobox(who, textvariable=self.performer, width=30,
-                                            values=self.performers)
+                                            values=[p.fio for p in self.performers])
         self.performer_combo.pack(side="left", padx=(10, 0))
         self.performer.trace_add("write", lambda *_: self._on_performer())
-        if not self.performers:
-            ttk.Label(who, foreground="#a05000",
-                      text=f"Нет списка исполнителей (файл шаблоны\\{PERFORMERS_FILE.name})"
-                      ).pack(side="left", padx=10)
+        self.performer_hint = tk.StringVar()
+        self.performer_hint_label = ttk.Label(who, textvariable=self.performer_hint)
+        self.performer_hint_label.pack(side="left", padx=10)
+        self._update_performer_hint()
 
         top = ttk.Frame(tab)
         top.pack(fill="x")
@@ -190,9 +236,12 @@ class App(tk.Tk):
         add.pack(fill="x", side="bottom", pady=(8, 0))
         ttk.Label(add, text="Добавить материал:").pack(side="left")
         self.add_var = tk.StringVar()
-        self.add_combo = ttk.Combobox(add, textvariable=self.add_var,
-                                      values=[m.name for m in self.catalog])
+        self.add_combo = ttk.Combobox(add, textvariable=self.add_var, height=20)
         self.add_combo.pack(side="left", fill="x", expand=True, padx=6)
+        # поиск по коду или части названия прямо при наборе
+        self.add_combo.bind("<KeyRelease>", lambda e: self._filter_catalog(e))
+        self.add_combo.bind("<Return>", lambda e: self._add_material())
+        self._filter_catalog()
         self.add_btn = ttk.Button(add, text="Добавить", command=self._add_material)
         self.add_btn.pack(side="left")
 
@@ -249,6 +298,7 @@ class App(tk.Tk):
         self._loading_form = False
 
     def _on_performer(self) -> None:
+        self._update_performer_hint()
         if self._loading_form or not self.current:
             return
         name = " ".join(self.performer.get().split())
@@ -256,6 +306,22 @@ class App(tk.Tk):
             self.current.performer = name
             self.last_performer = name
             self._mark_dirty()
+
+    def _update_performer_hint(self) -> None:
+        if not self.performers:
+            self.performer_hint.set(f"Нет списка исполнителей (файл шаблоны\\{PERFORMERS_XLSX.name})")
+            self.performer_hint_label.configure(foreground="#a05000")
+            return
+        name = " ".join(self.performer.get().split())
+        p = self._performer(name)
+        if p:
+            self.performer_hint.set(p.position)
+            self.performer_hint_label.configure(foreground="#555")
+        elif name:
+            self.performer_hint.set("нет в списке исполнителей — должность не подставится")
+            self.performer_hint_label.configure(foreground="#a05000")
+        else:
+            self.performer_hint.set("")
 
     # ---------- материалы ----------
     def _on_work_type(self) -> None:
@@ -269,7 +335,7 @@ class App(tk.Tk):
             self.work_type.set(req.work_type)
             return
         req.work_type = new
-        req.materials = default_materials(new)
+        req.materials = default_materials(new, self.warehouse)
         req.materials_edited = False
         self._mark_dirty()
         self._render_materials()
@@ -281,7 +347,7 @@ class App(tk.Tk):
         if req.materials_edited and not messagebox.askyesno(
                 "Стандартный перечень", "Вернуть стандартный перечень и количества?"):
             return
-        req.materials = default_materials(req.work_type)
+        req.materials = default_materials(req.work_type, self.warehouse)
         req.materials_edited = False
         self._mark_dirty()
         self._render_materials()
@@ -291,17 +357,29 @@ class App(tk.Tk):
             self.current.materials_edited = True
             self._mark_dirty()
 
+    def _filter_catalog(self, event=None) -> None:
+        if event is not None and event.keysym in ("Up", "Down", "Return", "Escape", "Tab"):
+            return
+        q = self.add_var.get().strip().lower()
+        labels = [m.label for m in self.catalog
+                  if not q or q in m.name.lower() or q in m.code.lower()]
+        self.add_combo.configure(values=labels[:300])
+
     def _add_material(self) -> None:
         req = self.current
-        name = self.add_var.get().strip()
-        if not req or not name:
+        text = self.add_var.get().strip()
+        if not req or not text:
             return
-        if any(m.name == name for m in req.materials):
+        known = next((m for m in self.catalog if text in (m.label, m.name, m.code)), None)
+        new = (replace(known, qty=1.0, step=1.0) if known
+               else Material(text, "", "шт", 1))
+        key = code_key(new.code) or new.name
+        if any((code_key(m.code) or m.name) == key for m in req.materials):
             messagebox.showinfo("Материал", "Этот материал уже есть в списке.")
             return
-        known = next((m for m in self.catalog if m.name == name), None)
-        req.materials.append(replace(known) if known else Material(name, "", "шт", 1))
+        req.materials.append(new)
         self.add_var.set("")
+        self._filter_catalog()
         self._materials_changed()
         self._render_materials()
         self.after(50, lambda: self.mat_frame.canvas.yview_moveto(1.0))
@@ -334,8 +412,8 @@ class App(tk.Tk):
         wt = req.work_type if req else self.work_type.get()
 
         if req and not items and not req.materials_edited:
-            self.mat_info.set(f"Для вида работ «{wt}» нет стандартного перечня "
-                              f"(файл шаблоны\\{WORK_TYPES[wt]}). Добавьте материалы вручную.")
+            self.mat_info.set(f"Для вида работ «{wt}» стандартный перечень пуст. "
+                              "Задайте его в «Настройках» или добавьте материалы вручную.")
         else:
             self.mat_info.set("Материалы с количеством 0 в отчёт не попадут." if items else "")
 
@@ -416,7 +494,7 @@ class App(tk.Tk):
             path = Path(p)
             if any(r.pdf_path == path for r in self.requests):
                 continue
-            req = Request(path, materials=default_materials(DEFAULT_WORK_TYPE),
+            req = Request(path, materials=default_materials(DEFAULT_WORK_TYPE, self.warehouse),
                           performer=self.last_performer)
             self.requests.append(req)
             self._enqueue(req)
@@ -441,8 +519,7 @@ class App(tk.Tk):
                 if kind == "parse":
                     self.results.put(("parse", payload, parse_request(str(payload.pdf_path)), None))
                 else:  # отчёт
-                    build_report(**payload)
-                    self.results.put(("report", payload, None, None))
+                    self.results.put(("report", payload, build_report_set(**payload), None))
             except Exception as exc:  # показываем пользователю, не роняем поток
                 self.results.put((kind, payload, None, exc))
             finally:
@@ -454,7 +531,7 @@ class App(tk.Tk):
             if kind == "parse":
                 self._on_parsed(payload, data, error)
             else:
-                self._on_report(payload, error)
+                self._on_report(payload, data, error)
         self._update_status()
         self.after(200, self._poll_results)
 
@@ -500,28 +577,39 @@ class App(tk.Tk):
         if not used and not messagebox.askyesno(
                 "Отчёт", "Список материалов пуст. Сформировать отчёт без материалов?"):
             return
-        out = filedialog.asksaveasfilename(
-            title="Сохранить отчёт", defaultextension=".doc",
-            initialdir=str(req.pdf_path.parent),
-            initialfile=f"отчет_о_выполненной_работе_{req.title}.doc",
-            filetypes=[("Документ Word 97–2003", "*.doc")])
-        if not out:
+        parent = filedialog.askdirectory(
+            title="Куда сохранить отчёт (будет создана папка «Отчёт …»)",
+            initialdir=str(req.pdf_path.parent), mustexist=True)
+        if not parent:
             return
+        out_dir = Path(parent) / f"Отчёт {req.title}"
+        if out_dir.exists() and any(out_dir.iterdir()) and not messagebox.askyesno(
+                "Отчёт", f"Папка уже есть:\n{out_dir}\n\nПерезаписать документы в ней?"):
+            return
+        values = build_values(req.data, self._performer(req.performer) or Performer(req.performer),
+                              req.work_type)
         self.status.set("Отчёт: формирование…")
-        self.jobs.put(("report", {"out_path": out, "reason": req.data.get("reason", ""),
-                                  "materials": used, "performer": req.performer}))
+        self.jobs.put(("report", {"out_dir": out_dir, "reason": req.data.get("reason", ""),
+                                  "materials": used, "values": values}))
         self._update_status()
 
-    def _on_report(self, payload: dict, error) -> None:
+    def _on_report(self, payload: dict, result, error) -> None:
         if error:
             msg = str(error) if isinstance(error, ReportError) else repr(error)
             self.status.set("Отчёт: ошибка")
             messagebox.showerror("Ошибка формирования отчёта", msg)
             return
-        out = payload["out_path"]
-        self.status.set(f"Отчёт сохранён: {Path(out).name}")
-        if messagebox.askyesno("Отчёт готов", f"Отчёт сохранён:\n{out}\n\nОткрыть его?"):
-            os.startfile(out)
+        out_dir = payload["out_dir"]
+        self.status.set(f"Отчёт сохранён: {out_dir.name} ({len(result.files)} файл.)")
+        text = f"Документы сохранены в папку:\n{out_dir}\n\n" + "\n".join(
+            f"• {f.relative_to(out_dir)}" for f in result.files)
+        if result.unknown:
+            text += "\n\nНе заменены неизвестные переменные (опечатка в шаблоне?):\n" + "\n".join(
+                f"• {name}: " + ", ".join("{%" + v + "%}" for v in sorted(vs))
+                for name, vs in result.unknown.items())
+        if messagebox.askyesno("Отчёт готов", text + "\n\nОткрыть папку?",
+                               icon="warning" if result.unknown else "info"):
+            os.startfile(out_dir)
 
     # ---------- сохранение ----------
     def save_current(self) -> None:
