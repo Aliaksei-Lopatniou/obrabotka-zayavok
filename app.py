@@ -32,7 +32,7 @@ class Request:
     work_type: str = DEFAULT_WORK_TYPE
     materials: list[Material] = field(default_factory=list)
     materials_edited: bool = False
-    performer: str = ""
+    performers: list[str] = field(default_factory=list)  # ФИО по порядку
     car: str = ""  # Car.label
     saved: bool = False
 
@@ -61,7 +61,8 @@ class App(tk.Tk):
         self.performers: list[Performer] = []
         self.cars: list[Car] = []
         self._source_errors = self._load_sources()
-        self.last_performer = self.performers[0].fio if len(self.performers) == 1 else ""
+        # новые заявки получают исполнителей предыдущей (обычно выезжает та же бригада)
+        self.last_performers = [self.performers[0].fio] if len(self.performers) == 1 else []
         self.last_car = self.cars[0].label if len(self.cars) == 1 else ""
 
         self._build_ui()
@@ -97,6 +98,7 @@ class App(tk.Tk):
         self.performer_combo.configure(values=[p.fio for p in self.performers])
         self.car_combo.configure(values=[c.label for c in self.cars])
         self._update_performer_hint()
+        self._render_performers()  # должности и пометки «нет в списке» могли измениться
         self._update_car_hint()
         self._filter_catalog()
         self.status.set(f"Склад: {len(self.warehouse)} позиций, "
@@ -106,6 +108,10 @@ class App(tk.Tk):
 
     def _performer(self, fio: str) -> Performer | None:
         return next((p for p in self.performers if p.fio == fio), None)
+
+    def _people(self, req: Request) -> list[Performer]:
+        """Исполнители заявки по порядку; вписанные вручную — только с ФИО."""
+        return [self._performer(n) or Performer(n) for n in req.performers]
 
     def _car(self, label: str) -> Car | None:
         """Автомобиль из списка; вписанный вручную текст — как название без номера."""
@@ -125,8 +131,7 @@ class App(tk.Tk):
         req = self.current
         if req is None or not req.data:
             return {}
-        return build_values(req.data, self._performer(req.performer) or Performer(req.performer),
-                            req.work_type, self._car(req.car))
+        return build_values(req.data, self._people(req), req.work_type, self._car(req.car))
 
     # ---------- интерфейс ----------
     def _build_ui(self) -> None:
@@ -229,15 +234,42 @@ class App(tk.Tk):
     def _build_materials_tab(self, tab: ttk.Frame) -> None:
         who = ttk.Frame(tab)
         who.pack(fill="x", pady=(0, 8))
-        ttk.Label(who, text="Исполнитель:", style="Field.TLabel").pack(side="left")
+        ttk.Label(who, text="Исполнители:", style="Field.TLabel").pack(side="left", anchor="n")
+        box = ttk.Frame(who)
+        box.pack(side="left", fill="x", expand=True, padx=(10, 0))
+        pick = ttk.Frame(box)
+        pick.pack(fill="x")
         self.performer = tk.StringVar()
-        self.performer_combo = ttk.Combobox(who, textvariable=self.performer, width=30,
+        self.performer_combo = ttk.Combobox(pick, textvariable=self.performer, width=30,
                                             values=[p.fio for p in self.performers])
-        self.performer_combo.pack(side="left", padx=(10, 0))
-        self.performer.trace_add("write", lambda *_: self._on_performer())
+        self.performer_combo.pack(side="left")
+        # выбор из списка сразу добавляет; вписанное вручную — по Enter или кнопке
+        self.performer_combo.bind("<<ComboboxSelected>>", lambda e: self._add_performer())
+        self.performer_combo.bind("<Return>", lambda e: self._add_performer())
+        self.performer.trace_add("write", lambda *_: self._update_performer_hint())
+        self.performer_add_btn = ttk.Button(pick, text="Добавить", command=self._add_performer)
+        self.performer_add_btn.pack(side="left", padx=6)
         self.performer_hint = tk.StringVar()
-        self.performer_hint_label = ttk.Label(who, textvariable=self.performer_hint)
-        self.performer_hint_label.pack(side="left", padx=10)
+        self.performer_hint_label = ttk.Label(pick, textvariable=self.performer_hint)
+        self.performer_hint_label.pack(side="left", padx=4)
+
+        chosen = ttk.Frame(box)
+        chosen.pack(fill="x", pady=(4, 0))
+        self.performer_list = tk.Listbox(chosen, height=3, activestyle="none",
+                                         exportselection=False, font=("Segoe UI", 10))
+        self.performer_list.pack(side="left", fill="x", expand=True)
+        self.performer_list.bind("<Delete>", lambda e: self._remove_performer())
+        btns = ttk.Frame(chosen)
+        btns.pack(side="left", padx=(6, 0), anchor="n")
+        self.performer_btns = [
+            ttk.Button(btns, text="▲", style="Small.TButton",
+                       command=lambda: self._move_performer(-1)),
+            ttk.Button(btns, text="▼", style="Small.TButton",
+                       command=lambda: self._move_performer(+1)),
+            ttk.Button(btns, text="Убрать", command=self._remove_performer),
+        ]
+        for b in self.performer_btns:
+            b.pack(side="left", padx=1)
         self._update_performer_hint()
 
         car_row = ttk.Frame(tab)
@@ -295,7 +327,8 @@ class App(tk.Tk):
         for w in getattr(self, "work_buttons", []) + [
                 getattr(self, "reset_btn", None), getattr(self, "add_btn", None),
                 getattr(self, "add_combo", None), getattr(self, "performer_combo", None),
-                getattr(self, "car_combo", None)]:
+                getattr(self, "performer_add_btn", None), getattr(self, "performer_list", None),
+                getattr(self, "car_combo", None)] + getattr(self, "performer_btns", []):
             if w is not None:
                 w.configure(state=state)
 
@@ -331,22 +364,66 @@ class App(tk.Tk):
             else:
                 w.var.set(value)
         self.work_type.set(req.work_type if req else DEFAULT_WORK_TYPE)
-        self.performer.set(req.performer if req else "")
+        self.performer.set("")
         self.car.set(req.car if req else "")
         self._render_materials()
+        self._render_performers()
         if not req:
             self._set_form_state("disabled")
         self._loading_form = False
 
-    def _on_performer(self) -> None:
-        self._update_performer_hint()
-        if self._loading_form or not self.current:
-            return
+    # ---------- исполнители ----------
+    def _render_performers(self, select: int | None = None) -> None:
+        lb = self.performer_list
+        state = lb.cget("state")
+        lb.configure(state="normal")
+        lb.delete(0, "end")
+        names = self.current.performers if self.current else []
+        for i, name in enumerate(names, 1):
+            p = self._performer(name)
+            extra = f" — {p.position}" if p and p.position else (
+                "" if p else "  (нет в списке — должность и падежи не подставятся)")
+            lb.insert("end", f"{i}. {name}{extra}")
+            if not p:
+                lb.itemconfigure(i - 1, foreground="#a05000")
+        if select is not None and 0 <= select < len(names):
+            lb.selection_set(select)
+            lb.see(select)
+        lb.configure(state=state)
+
+    def _performers_changed(self, select: int | None = None) -> None:
+        self.last_performers = list(self.current.performers)
+        self._render_performers(select)
+        self._mark_dirty()
+
+    def _add_performer(self) -> None:
+        req = self.current
         name = " ".join(self.performer.get().split())
-        if name != self.current.performer:
-            self.current.performer = name
-            self.last_performer = name
-            self._mark_dirty()
+        if not req or not name:
+            return
+        if name in req.performers:
+            messagebox.showinfo("Исполнители", f"{name} уже есть в списке.")
+        else:
+            req.performers.append(name)
+            self._performers_changed(len(req.performers) - 1)
+        self.performer.set("")
+
+    def _remove_performer(self) -> None:
+        sel = self.performer_list.curselection()
+        if not self.current or not sel:
+            return
+        del self.current.performers[sel[0]]
+        self._performers_changed(min(sel[0], len(self.current.performers) - 1))
+
+    def _move_performer(self, delta: int) -> None:
+        sel = self.performer_list.curselection()
+        if not self.current or not sel:
+            return
+        i, items = sel[0], self.current.performers
+        if not 0 <= i + delta < len(items):
+            return
+        items[i], items[i + delta] = items[i + delta], items[i]
+        self._performers_changed(i + delta)
 
     def _update_performer_hint(self) -> None:
         if not self.performers:
@@ -359,7 +436,8 @@ class App(tk.Tk):
             self.performer_hint.set(p.position)
             self.performer_hint_label.configure(foreground="#555")
         elif name:
-            self.performer_hint.set("нет в списке исполнителей — должность не подставится")
+            self.performer_hint.set("нет в списке — Enter или «Добавить», "
+                                    "должность и падежи не подставятся")
             self.performer_hint_label.configure(foreground="#a05000")
         else:
             self.performer_hint.set("")
@@ -557,7 +635,7 @@ class App(tk.Tk):
             if any(r.pdf_path == path for r in self.requests):
                 continue
             req = Request(path, materials=default_materials(DEFAULT_WORK_TYPE, self.warehouse),
-                          performer=self.last_performer, car=self.last_car)
+                          performers=list(self.last_performers), car=self.last_car)
             self.requests.append(req)
             self._enqueue(req)
         self._refresh_list()
@@ -630,8 +708,8 @@ class App(tk.Tk):
         if not req or not req.data:
             messagebox.showinfo("Отчёт", "Сначала добавьте и выберите заявку.")
             return
-        if not req.performer:
-            messagebox.showinfo("Отчёт", "Выберите исполнителя на вкладке «Работы и материалы».")
+        if not req.performers:
+            messagebox.showinfo("Отчёт", "Добавьте исполнителей на вкладке «Работы и материалы».")
             self.tabs.select(1)
             self.performer_combo.focus_set()
             return
@@ -654,8 +732,7 @@ class App(tk.Tk):
         if out_dir.exists() and any(out_dir.iterdir()) and not messagebox.askyesno(
                 "Отчёт", f"Папка уже есть:\n{out_dir}\n\nПерезаписать документы в ней?"):
             return
-        values = build_values(req.data, self._performer(req.performer) or Performer(req.performer),
-                              req.work_type, self._car(req.car))
+        values = build_values(req.data, self._people(req), req.work_type, self._car(req.car))
         self.status.set("Отчёт: формирование…")
         self.jobs.put(("report", {"out_dir": out_dir, "reason": req.data.get("reason", ""),
                                   "materials": used, "values": values}))
@@ -690,7 +767,7 @@ class App(tk.Tk):
             "source_pdf": str(req.pdf_path),
             "fields": req.data,
             "work_type": req.work_type,
-            "performer": req.performer,
+            "performers": req.performers,
             "car": req.car,
             "materials": [asdict(m) for m in req.materials],
         }

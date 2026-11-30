@@ -44,11 +44,27 @@ FIELD_VARS: dict[str, str] = {
     "signer_name": "подписант",
 }
 
+MAX_PERFORMERS = 10  # сколько нумерованных переменных исполнителей заполняется
+
+# Части сведений об исполнителе: суффикс переменной → (описание, функция)
+_PERSON_PARTS: dict[str, tuple[str, object]] = {
+    "фио": ("ФИО (кто?): Иванов И.И.", lambda p: p.fio),
+    "должность": ("должность (кто?): инженер", lambda p: p.position),
+    "фио_дп": ("ФИО в дательном падеже (кому?): Иванову И.И.", lambda p: p.fio_dp),
+    "должность_дп": ("должность в дательном падеже (кому?): инженеру", lambda p: p.position_dp),
+}
+
 PERFORMER_VARS: dict[str, str] = {
-    "исполнитель_фио": "ФИО исполнителя (кто?): Иванов И.И.",
-    "исполнитель_должность": "Должность исполнителя (кто?): инженер",
-    "исполнитель_фио_дп": "ФИО исполнителя в дательном падеже (кому?): Иванову И.И.",
-    "исполнитель_должность_дп": "Должность исполнителя в дательном падеже (кому?): инженеру",
+    **{f"исполнитель_{k}": f"Первый исполнитель — {d}" for k, (d, _) in _PERSON_PARTS.items()},
+    **{f"исполнительN_{k}": f"Вместо N — номер исполнителя по порядку (1–{MAX_PERFORMERS}), "
+                            f"например исполнитель2_{k}: {d}; нет такого — пусто"
+       for k, (d, _) in _PERSON_PARTS.items()},
+    "исполнители_фио": "Все исполнители через запятую: Иванов И.И., Петров П.П.",
+    "исполнители_фио_дп": "Все в дательном падеже: Иванову И.И., Петрову П.П.",
+    "исполнители_должность_фио": "Все с должностями: инженер Иванов И.И., техник Петров П.П.",
+    "исполнители_должность_фио_дп": "Все с должностями в дательном падеже: "
+                                    "инженеру Иванову И.И., технику Петрову П.П.",
+    "исполнители_количество": "Число исполнителей: 2",
 }
 
 CAR_VARS: dict[str, str] = {
@@ -82,7 +98,8 @@ def variable_groups() -> list[tuple[str, list[tuple[str, str]]]]:
     return [
         ("Данные из заявки (распознаются из PDF, правятся в программе)",
          [(v, titles.get(k, k)) for k, v in FIELD_VARS.items()]),
-        ("Исполнитель (выбирается в программе, список — шаблоны\\исполнители.xlsx)",
+        ("Исполнители (выбираются в программе, один или несколько; "
+         "список — шаблоны\\исполнители.xlsx)",
          list(PERFORMER_VARS.items())),
         ("Автомобиль (выбирается в программе, список — шаблоны\\автомобили.xlsx)",
          list(CAR_VARS.items())),
@@ -95,20 +112,37 @@ def variables_help() -> list[tuple[str, str]]:
     return [(_tok(k), d) for _, items in variable_groups() for k, d in items]
 
 
-def build_values(data: dict[str, str], performer: Performer | None, work_type: str,
-                 car=None) -> dict:
-    p = performer or Performer("")
+def build_values(data: dict[str, str], performers, work_type: str, car=None) -> dict:
+    """performers — список исполнителей по порядку (или один Performer)."""
+    if performers is None:
+        people: list[Performer] = []
+    elif isinstance(performers, Performer):
+        people = [performers]
+    else:
+        people = [p for p in performers if p and p.fio]
+    empty = Performer("")
+
+    def joined(fn) -> str:
+        return ", ".join(x for x in (" ".join(fn(p).split()) for p in people) if x)
+
     values = {
-        "исполнитель_фио": p.fio,
-        "исполнитель_должность": p.position,
-        "исполнитель_фио_дп": p.fio_dp,
-        "исполнитель_должность_дп": p.position_dp,
+        "исполнители_фио": joined(lambda p: p.fio),
+        "исполнители_фио_дп": joined(lambda p: p.fio_dp),
+        "исполнители_должность_фио": joined(lambda p: f"{p.position} {p.fio}"),
+        "исполнители_должность_фио_дп": joined(lambda p: f"{p.position_dp} {p.fio_dp}"),
+        "исполнители_количество": str(len(people)) if people else "",
+    }
+    for k, (_, get) in _PERSON_PARTS.items():
+        values[f"исполнитель_{k}"] = get(people[0] if people else empty)
+        for n in range(1, MAX_PERFORMERS + 1):
+            values[f"исполнитель{n}_{k}"] = get(people[n - 1] if n <= len(people) else empty)
+    values.update({
         "автомобиль": car.name if car else "",
         "автомобиль_номер": car.number if car else "",
         "автомобиль_полностью": car.label if car else "",
         "вид_работ": work_type,
         "дата_отчета": date.today().strftime("%d.%m.%Y"),
-    }
+    })
     for key, var in FIELD_VARS.items():
         values[var] = data.get(key, "")
     return {var_key(k): str(v or "") for k, v in values.items()}
@@ -141,9 +175,18 @@ def instruction_text(examples: dict[str, str] | None = None) -> str:
         "   её в списке «Не заменены неизвестные переменные».",
         "7. Пустое значение (поле не заполнено) заменяется пустым местом.",
         "",
-        "Падежи есть только у исполнителя: ФИО и должность в именительном (кто?)",
+        "Падежи есть только у исполнителей: ФИО и должность в именительном (кто?)",
         "и в дательном (кому?) падеже — их берут из исполнители.xlsx.",
         "Остальные данные вставляются так, как записаны в программе.",
+        "",
+        "Несколько исполнителей",
+        "-" * 60,
+        "В заявке можно выбрать несколько исполнителей; их порядок задаётся в программе.",
+        "  {%исполнитель_фио%}   — первый исполнитель (подходит, если он один);",
+        "  {%исполнитель1_фио%}, {%исполнитель2_фио%}, … — по номеру: удобно для",
+        "      таблицы, где каждому исполнителю своя строка. Строки для тех, кого",
+        "      не выбрали, останутся пустыми;",
+        "  {%исполнители_фио%}   — все сразу через запятую, для текста.",
         "",
     ]
     for title, items in variable_groups():
@@ -151,7 +194,7 @@ def instruction_text(examples: dict[str, str] | None = None) -> str:
         width = max(len(_tok(k)) for k, _ in items) + 2
         for k, desc in items:
             row = f"{_tok(k):<{width}}{desc}"
-            ex = (examples or {}).get(k, "")
+            ex = (examples or {}).get(k.replace("исполнительN_", "исполнитель1_"), "")
             if ex:
                 ex = " / ".join(x.strip() for x in ex.splitlines() if x.strip())
                 row += "\n" + " " * width + f"пример: {ex}"
