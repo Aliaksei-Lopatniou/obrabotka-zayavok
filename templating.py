@@ -31,6 +31,8 @@ FIELD_VARS: dict[str, str] = {
     "serial_number": "заводской_номер",
     "reason": "причина_вызова",
     "attachment": "приложение",
+    "vehicle": "машина",
+    "task_number": "задание_номер",
     "applicant_position": "заявитель_должность",
     "applicant_name": "заявитель_имя",
     "applicant_surname": "заявитель_фамилия",
@@ -250,6 +252,8 @@ def instruction_text(examples: dict[str, str] | None = None) -> str:
         "   в документе как есть, а программа после формирования отчёта покажет",
         "   её в списке «Не заменены неизвестные переменные».",
         "7. Пустое значение (поле не заполнено) заменяется пустым местом.",
+        "8. Переменные можно ставить и в имя файла шаблона:",
+        "   «акт к заданию №{%задание_номер%}.docx» → «акт к заданию №84.docx».",
         "",
         "Падежи есть только у исполнителей: именительный (кто?), дательный (_дп, кому?),",
         "родительный (_рп, кого?) и творительный (_тп, кем?). Их берут из колонок",
@@ -505,6 +509,20 @@ def render_file(office: Office, src: Path, dst: Path, values: dict[str, str],
             wb.Close(False)
         return unknown
     return set()  # прочие файлы просто копируются
+
+
+_BAD_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def render_name(name: str, values: dict[str, str]) -> str:
+    """Имя файла с подставленными переменными: «акт к заданию №{%задание_номер%}.docx»."""
+    def sub(m):
+        v = values.get(var_key(m.group(1)), "")
+        return _BAD_NAME_CHARS.sub("-", " ".join(v.split()))
+    out = VAR_RE.sub(sub, name)
+    stem, dot, ext = out.rpartition(".")
+    stem = re.sub(r"\s+", " ", stem).strip(" .№") if dot else out  # номера нет — без «№»
+    return f"{stem}.{ext}" if dot and stem else out
 
 
 def template_files(src_dir: Path = READY_DIR) -> list[Path]:

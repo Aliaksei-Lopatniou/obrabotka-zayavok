@@ -8,8 +8,8 @@ import shutil
 from pathlib import Path
 
 from materials import Material, TEMPLATES_DIR, format_qty
-from templating import (READY_DIR, WORD_EXT, Office, RenderResult, build_rows, render_file,
-                        replace_in_word, template_files)
+from templating import (MAX_PERFORMERS, READY_DIR, WORD_EXT, Office, RenderResult, build_rows,
+                        render_file, render_name, replace_in_word, template_files)
 
 TEMPLATE = TEMPLATES_DIR / "отчет_о_работе.doc"
 MAIN_STEM = "отчет_о_работе"
@@ -58,7 +58,8 @@ def build_report_set(out_dir: str | Path, reason: str, materials: list[Material]
             doc = office.word.Documents.Open(str(dst), False, False, False)
             try:
                 _fill_reason(doc, reason)
-                _append_materials_page(doc, materials)
+                _append_materials_page(doc, materials, values.get("машина", ""),
+                                       _signers(values))
                 _replace_all(doc, LEGACY_PERFORMER, values.get("исполнитель_фио", ""))
                 unknown = replace_in_word(doc, values, rows)
                 doc.Save()
@@ -71,7 +72,8 @@ def build_report_set(out_dir: str | Path, reason: str, materials: list[Material]
                 result.unknown[dst.name] = unknown
 
         for src in others:
-            dst = out_dir / src.relative_to(READY_DIR)
+            rel = src.relative_to(READY_DIR)
+            dst = out_dir / rel.parent / render_name(rel.name, values)
             dst.parent.mkdir(parents=True, exist_ok=True)
             _copy(src, dst)
             unknown = render_file(office, src, dst, values, rows)
@@ -120,7 +122,23 @@ def _fill_reason(doc, reason: str) -> None:
     tail.Text = f" {body} {ATTACHMENT_NOTE}" if body else f" {ATTACHMENT_NOTE}"
 
 
-def _append_materials_page(doc, materials: list[Material]) -> None:
+COPIES = 2  # сколько одинаковых таблиц материалов на второй странице
+
+
+def _signers(values: dict[str, str]) -> list[tuple[str, str]]:
+    """(должность, ФИО) исполнителей по порядку — для подписи под таблицей."""
+    out = []
+    for n in range(1, MAX_PERFORMERS + 1):
+        fio = values.get(f"исполнитель{n}_фио", "")
+        if fio:
+            pos = values.get(f"исполнитель{n}_должность", "")
+            out.append((pos[:1].upper() + pos[1:], fio))
+    return out
+
+
+def _append_materials_page(doc, materials: list[Material], vehicle: str = "",
+                           signers: list[tuple[str, str]] | None = None) -> None:
+    """Вторая страница: COPIES одинаковых блоков «машина — таблица — подпись»."""
     font_name = doc.Paragraphs(_find_index(doc, PLACEHOLDER_AFTER)).Range.Font.Name
     # Значения копируем сразу: COM-объект абзаца «съезжает» после вставок в документ.
     sig_par = _find_paragraph(doc, "Подпись ответственного лица")
@@ -132,22 +150,54 @@ def _append_materials_page(doc, materials: list[Material]) -> None:
             "size": sig_par.Range.Font.Size,
             "align": sig_par.Alignment,
         }
+    # подпись: исполнители, а если их нет — строка подписи с первой страницы
+    if signers:
+        sign_lines = [f"{pos}\t_______________\t{fio}" if pos else f"_______________\t{fio}"
+                      for pos, fio in signers]
+        sign_font, sign_size, sign_align = font_name, 12, WD_ALIGN_LEFT
+    elif signature is not None:
+        sign_lines = [signature["text"]]
+        sign_font, sign_size, sign_align = signature["font"], signature["size"], signature["align"]
+    else:
+        sign_lines = []
 
     title = _new_last_paragraph(doc, "Использованные материалы")
     _style_paragraph(title, font_name, 14, bold=True, align=WD_ALIGN_CENTER, after=12)
     title.ParagraphFormat.PageBreakBefore = True  # вторая страница
-    title.InsertParagraphAfter()
 
+    for copy in range(COPIES):
+        if vehicle:
+            v = _new_last_paragraph(doc, vehicle)
+            _style_paragraph(v, font_name, 12, bold=True, align=WD_ALIGN_CENTER, after=6)
+            if copy:
+                v.ParagraphFormat.SpaceBefore = 30
+        _add_materials_table(doc, materials, font_name)
+        for k, line in enumerate(sign_lines):
+            last = _new_last_paragraph(doc, line)
+            _style_paragraph(last, sign_font, sign_size, bold=False, align=sign_align, after=0)
+            last.ParagraphFormat.SpaceBefore = 18 if k == 0 else 6
+            if signers:  # «должность ____ ФИО»: подчёркивание и ФИО — по позициям табуляции
+                tabs = last.ParagraphFormat.TabStops
+                tabs.ClearAll()
+                tabs.Add(260)
+                tabs.Add(400)
+        if copy < COPIES - 1 and not vehicle:
+            gap = _new_last_paragraph(doc, "")
+            _style_paragraph(gap, font_name, 12, bold=False, align=WD_ALIGN_LEFT, after=0)
+            gap.ParagraphFormat.SpaceBefore = 18
+
+
+def _add_materials_table(doc, materials: list[Material], font_name: str) -> None:
     has_notes = any(m.note for m in materials)
     headers = ["№ п/п", "Наименование", "Код", "Ед. изм.", "Кол-во"]
-    widths = [32, 270, 55, 55, 55]  # пт, в сумме ≈ ширине текста страницы
+    widths = [32, 245, 80, 55, 55]  # пт, в сумме ≈ ширине текста страницы
     if has_notes:
         headers.append("Примечание")
-        widths = [28, 200, 45, 40, 45, 110]
+        widths = [28, 180, 75, 40, 45, 100]
 
-    anchor = doc.Paragraphs(doc.Paragraphs.Count).Range
+    anchor = _new_last_paragraph(doc, "")
     _style_paragraph(anchor, font_name, 12, bold=False, align=WD_ALIGN_LEFT, after=0)
-    rows = [h for h in [headers]] + [
+    rows = [headers] + [
         [str(i), m.name, m.code, m.unit, format_qty(m.qty)] + ([m.note] if has_notes else [])
         for i, m in enumerate(materials, 1)
     ]
@@ -178,12 +228,6 @@ def _append_materials_page(doc, materials: list[Material]) -> None:
     header = table.Rows(1)
     header.Range.Font.Bold = True
     header.Shading.BackgroundPatternColor = 0xEEEEEE  # BGR, светло-серый
-
-    if signature is not None:
-        last = _new_last_paragraph(doc, signature["text"])
-        _style_paragraph(last, signature["font"], signature["size"], bold=False,
-                         align=signature["align"], after=0)
-        last.ParagraphFormat.SpaceBefore = 24
 
 
 def _new_last_paragraph(doc, text: str):

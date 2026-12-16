@@ -27,6 +27,8 @@ FIELDS: list[Field] = [
     Field("serial_number", "Заводской №"),
     Field("reason", "Причина вызова (неисправность)", True),
     Field("attachment", "Приложение: СТС; серийный № РЭС; позывной", True),
+    Field("vehicle", "Машина, на которую установлено оборудование (для отчёта)"),
+    Field("task_number", "Номер задания (для имени акта; по умолчанию — исх. номер)"),
     Field("applicant_position", "Должность лица, подавшего заявку"),
     Field("applicant_name", "Имя, отчество лица, подавшего заявку"),
     Field("applicant_surname", "Фамилия составителя письма (внизу заявки)"),
@@ -452,6 +454,7 @@ def parse_pages(pages: list[OcrPage]) -> dict[str, str]:
     if rows:
         data["attachment"] = "\n".join(
             f"{i}. " + "; ".join(x for x in r if x) for i, r in enumerate(rows, 1))
+        data["vehicle"] = "; ".join(r[0] for r in rows if r[0])
         serials = [r[1] for r in rows if r[1]]
         if serials and re.search(r"(?i)приложени", data["serial_number"]):
             data["serial_number"] = ", ".join(serials)
@@ -461,6 +464,8 @@ def parse_pages(pages: list[OcrPage]) -> dict[str, str]:
         m = re.search(r"(?i)радиостанци\w*\s+\w+\s+([A-Z]{1,4}\d[\w\-]*)", data["equipment"])
         if m:
             data["model"] = m.group(1)
+
+    data["task_number"] = data["outgoing_number"]
 
     # --- нормализация ---
     for k in ("model", "inventory_number", "serial_number"):
