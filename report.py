@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 
 from materials import Material, TEMPLATES_DIR, format_qty
-from templating import (READY_DIR, WORD_EXT, Office, RenderResult, render_file,
+from templating import (READY_DIR, WORD_EXT, Office, RenderResult, build_rows, render_file,
                         replace_in_word, template_files)
 
 TEMPLATE = TEMPLATES_DIR / "отчет_о_работе.doc"
@@ -49,6 +49,7 @@ def build_report_set(out_dir: str | Path, reason: str, materials: list[Material]
         raise ReportError(f"Нет шаблонов: ни папки «{READY_DIR}», ни файла {TEMPLATE.name}.")
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    rows = build_rows(materials)
     result = RenderResult()
     with Office() as office:
         if main is not None:
@@ -59,7 +60,7 @@ def build_report_set(out_dir: str | Path, reason: str, materials: list[Material]
                 _fill_reason(doc, reason)
                 _append_materials_page(doc, materials)
                 _replace_all(doc, LEGACY_PERFORMER, values.get("исполнитель_фио", ""))
-                unknown = replace_in_word(doc, values)
+                unknown = replace_in_word(doc, values, rows)
                 doc.Save()
                 if pdf_copy:
                     doc.ExportAsFixedFormat(str(pdf_copy), WD_FORMAT_PDF)
@@ -73,7 +74,7 @@ def build_report_set(out_dir: str | Path, reason: str, materials: list[Material]
             dst = out_dir / src.relative_to(READY_DIR)
             dst.parent.mkdir(parents=True, exist_ok=True)
             _copy(src, dst)
-            unknown = render_file(office, src, dst, values)
+            unknown = render_file(office, src, dst, values, rows)
             result.files.append(dst)
             if unknown:
                 result.unknown[str(dst.relative_to(out_dir))] = unknown

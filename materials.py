@@ -8,16 +8,14 @@ import openpyxl
 
 APP_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = APP_DIR / "шаблоны"
-WAREHOUSE_FILE = TEMPLATES_DIR / "склад белинкасс.xlsx"
+# Единый каталог материалов. Строки, залитые цветом (серым), — оборудование,
+# которое кроме приложения попадает ещё и в акт технического обследования.
+WAREHOUSE_FILE = TEMPLATES_DIR / "белинкасс материалы.xlsx"
 SETTINGS_FILE = APP_DIR / "настройки.json"
 
-# Вид работ → старый Excel-перечень (форма «Приложение к отчёту»). Используется,
-# пока для вида работ не задан перечень в настройках программы.
-WORK_TYPES: dict[str, str] = {
-    "Установка": "материалы(установка).xlsx",
-    "Переустановка": "материалы(переустановка).xlsx",
-    "Ремонт": "материалы(ремонт).xlsx",
-}
+# Виды работ. Стандартный перечень для каждого задаётся в программе («Настройки…»)
+# из материалов каталога.
+WORK_TYPES: tuple[str, ...] = ("Установка", "Переустановка", "Ремонт")
 
 
 class MaterialsError(Exception):
@@ -33,6 +31,7 @@ class Material:
     note: str = ""
     step: float = 0.0  # шаг кнопок +/−
     price: float = 0.0  # цена со склада, руб. коп.
+    survey: bool = False  # выделен в каталоге → идёт и в акт обследования
 
     def __post_init__(self) -> None:
         # Дробные нормы (0,1 рулона, 0,04 бухты) меняются на свою же величину, остальные — на 1.
@@ -90,11 +89,13 @@ def load_warehouse(path: Path = WAREHOUSE_FILE) -> list[Material]:
     """
     if not path.is_file():
         return []
-    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    # не read_only: нужна заливка ячеек
+    wb = openpyxl.load_workbook(path, data_only=True)
     try:
-        rows = [list(r) for ws in wb.worksheets for r in ws.iter_rows(values_only=True)]
+        cells = [list(r) for ws in wb.worksheets for r in ws.iter_rows()]
     finally:
         wb.close()
+    rows = [[c.value for c in r] for r in cells]
 
     cols = None
     header_rows: set[int] = set()
@@ -139,8 +140,29 @@ def load_warehouse(path: Path = WAREHOUSE_FILE) -> list[Material]:
                     unit = str(v).strip()
                     break
         price = _num(get(price_c)) or 0.0
-        items.setdefault(code_key(code), Material(name, code, unit, 0.0, price=price, step=1.0))
+        # выделенной считается строка, где залита хоть одна ячейка до колонки цены (обычно «№»)
+        last = max(c for c in (code_c, name_c, unit_c, price_c) if c is not None)
+        survey = any(_highlighted(cell) for cell in cells[i][:last + 1])
+        items.setdefault(code_key(code), Material(name, code, unit, 0.0, price=price, step=1.0,
+                                                  survey=survey))
     return list(items.values())
+
+
+def _highlighted(cell) -> bool:
+    """Ячейка залита цветом (не белым и не «нет заливки»)."""
+    f = cell.fill
+    if f is None or f.fill_type in (None, "none"):
+        return False
+    c = f.fgColor
+    if c is None:
+        return False
+    if c.type == "rgb":
+        return str(c.rgb).upper()[-6:] != "FFFFFF"
+    if c.type == "theme":
+        return not (c.theme == 0 and not c.tint)  # тема 0 без оттенка — белый
+    if c.type == "indexed":
+        return c.indexed not in (9, 64, 65)  # белый и системные «без цвета»
+    return True
 
 
 # ---------- настройки: стандартные перечни ----------
@@ -164,57 +186,26 @@ def save_default_materials(defaults: dict[str, list[Material]]) -> None:
     SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def load_materials_xlsx(path: Path) -> list[Material]:
-    """Старый формат перечня («Приложение к отчёту»): колонка A — №, B — название."""
-    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
-    ws = wb.worksheets[0]
-    items = []
-    header_seen = False
-    for row in ws.iter_rows(min_col=1, max_col=7, values_only=True):
-        no, name, code, _unit_code, unit, qty, note = (list(row) + [None] * 7)[:7]
-        if not header_seen:
-            # первая строка данных идёт после строки нумерации колонок «1 2 3 …»
-            header_seen = str(no).strip() == "1" and str(name).strip() == "2"
-            continue
-        if not name or _num(no) is None:
-            continue
-        items.append(Material(str(name).strip(), _code(code), str(unit or "").strip(),
-                              _num(qty) or 0.0, str(note or "").strip()))
-    wb.close()
-    return items
-
-
 def default_materials(work_type: str, warehouse: list[Material] | None = None) -> list[Material]:
-    """Стандартный перечень: из настроек программы, иначе из старого Excel-файла.
-    Название, единица и цена уточняются по складу (по коду ТМЦ)."""
-    saved = _load_settings().get("defaults", {})
-    if work_type in saved:
-        items = [Material(d.get("name", ""), d.get("code", ""), d.get("unit", ""),
-                          float(d.get("qty", 0)), d.get("note", ""))
-                 for d in saved[work_type]]
-    else:
-        path = TEMPLATES_DIR / WORK_TYPES.get(work_type, "")
-        items = load_materials_xlsx(path) if path.is_file() else []
-
+    """Стандартный перечень вида работ из настроек программы. Название, единица,
+    цена и признак «в акт» уточняются по каталогу (по коду ТМЦ)."""
+    saved = _load_settings().get("defaults", {}).get(work_type, [])
+    items = [Material(d.get("name", ""), d.get("code", ""), d.get("unit", ""),
+                      float(d.get("qty", 0)), d.get("note", "")) for d in saved]
     by_code = {code_key(m.code): m for m in (warehouse or [])}
     out = []
     for m in items:
         w = by_code.get(code_key(m.code))
         if w:
-            m = replace(m, name=w.name, code=w.code, unit=w.unit or m.unit, price=w.price)
+            m = replace(m, name=w.name, code=w.code, unit=w.unit or m.unit, price=w.price,
+                        survey=w.survey)
         out.append(replace(m))
     return out
 
 
 def catalog(warehouse: list[Material] | None = None) -> list[Material]:
-    """Каталог для ручного добавления: склад, а если его нет — все материалы из перечней."""
-    if warehouse:
-        return sorted(warehouse, key=lambda m: m.name.lower())
-    seen: dict[str, Material] = {}
-    for wt in WORK_TYPES:
-        for m in default_materials(wt):
-            seen.setdefault(code_key(m.code) or m.name, replace(m, qty=0.0, step=1.0))
-    return sorted(seen.values(), key=lambda m: m.name.lower())
+    """Каталог для ручного добавления: материалы каталога по алфавиту."""
+    return sorted(warehouse or [], key=lambda m: m.name.lower())
 
 
 def as_dict(m: Material) -> dict:
@@ -226,7 +217,7 @@ if __name__ == "__main__":
 
     wh = load_warehouse(Path(sys.argv[1])) if len(sys.argv) > 1 else load_warehouse()
     print("склад:", len(wh))
-    for m in wh[:15]:
-        print(f"  {m.code:>12} | {m.unit:5} | {m.price:>10.2f} | {m.name}")
+    for m in wh:
+        print(f"  {m.code:>12} | {m.unit:5} | {m.price:>10.2f} | {'АКТ' if m.survey else '   '} | {m.name}")
     for wt in WORK_TYPES:
         print(wt, len(default_materials(wt, wh)))

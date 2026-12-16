@@ -1,4 +1,5 @@
-"""Исполнители работ: ФИО и должность, в т.ч. в дательном падеже (шаблоны/исполнители.xlsx)."""
+"""Исполнители работ: ФИО и должность в именительном, дательном и творительном падежах
+(шаблоны/исполнители.xlsx)."""
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,10 @@ class Performer:
     position: str = ""
     fio_dp: str = ""        # дательный падеж: «Иванову И.И.»
     position_dp: str = ""   # «ведущему инженеру»
+    fio_tp: str = ""        # творительный падеж: «Ивановым И.И.»
+    position_tp: str = ""   # «ведущим инженером»
+    fio_rp: str = ""        # родительный падеж: «Иванова И.И.»
+    position_rp: str = ""   # «ведущего инженера»
 
 
 def _clean(v) -> str:
@@ -27,20 +32,29 @@ def _norm(v) -> str:
     return re.sub(r"[^a-zа-яё]", "", str(v or "").lower().replace("ё", "е"))
 
 
-def _is_dative(h: str) -> bool:
-    return any(k in h for k in ("дат", "дп", "кому"))
+def _case(h: str) -> str:
+    """Суффикс падежа по заголовку колонки: «_dp» (дательный), «_rp» (родительный),
+    «_tp» (творительный) или "" (именительный)."""
+    if any(k in h for k in ("дат", "дп", "кому")):
+        return "_dp"
+    if any(k in h for k in ("род", "рп", "кого")):
+        return "_rp"
+    if any(k in h for k in ("твор", "тп", "кем")):
+        return "_tp"
+    return ""
 
 
 def load_performers_xlsx(path: Path = PERFORMERS_XLSX) -> list[Performer]:
     """Ищет строку заголовка с «ФИО»/«Должность» (по ним определяет колонки).
-    Без заголовка колонки берутся по порядку: ФИО, должность, ФИО (дат.), должность (дат.)."""
+    Падеж колонки — по заголовку: «ФИО дп», «должность рп», «ФИО тп»… Без заголовка
+    колонки берутся по порядку: ФИО, должность, ФИО (дат.), должность (дат.)."""
     wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
     try:
         rows = [list(r) for r in wb.worksheets[0].iter_rows(values_only=True)]
     finally:
         wb.close()
 
-    cols = {"fio": 0, "position": 1, "fio_dp": 2, "position_dp": 3}
+    cols: dict[str, int] = {"fio": 0, "position": 1, "fio_dp": 2, "position_dp": 3}
     start = 0
     for i, row in enumerate(rows[:20]):
         n = [_norm(v) for v in row]
@@ -49,20 +63,21 @@ def load_performers_xlsx(path: Path = PERFORMERS_XLSX) -> list[Performer]:
         found = {}
         for c, t in enumerate(n):
             if "фио" in t or "фамил" in t:
-                found.setdefault("fio_dp" if _is_dative(t) else "fio", c)
+                found.setdefault("fio" + _case(t), c)
             elif "должн" in t:
-                found.setdefault("position_dp" if _is_dative(t) else "position", c)
-        cols.update(found)
+                found.setdefault("position" + _case(t), c)
+        cols = found  # есть заголовок — берём только найденные колонки
         start = i + 1
         break
 
     out: list[Performer] = []
     for row in rows[start:]:
-        get = lambda k: _clean(row[cols[k]]) if cols[k] < len(row) else ""  # noqa: E731
+        get = lambda k: _clean(row[cols[k]]) if k in cols and cols[k] < len(row) else ""  # noqa: E731
         fio = get("fio")
         if not fio or any(p.fio == fio for p in out):
             continue
-        out.append(Performer(fio, get("position"), get("fio_dp"), get("position_dp")))
+        out.append(Performer(fio, get("position"), get("fio_dp"), get("position_dp"),
+                             get("fio_tp"), get("position_tp"), get("fio_rp"), get("position_rp")))
     return out
 
 

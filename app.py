@@ -34,6 +34,9 @@ class Request:
     materials_edited: bool = False
     performers: list[str] = field(default_factory=list)  # ФИО по порядку
     car: str = ""  # Car.label
+    findings: str = ""  # «По результатам обследования выявлено» для акта
+    findings_edited: bool = False  # правили вручную — не пересобирать из материалов
+    findings_offered: set = field(default_factory=set)  # коды, по которым строка уже была
     saved: bool = False
 
     @property
@@ -131,7 +134,8 @@ class App(tk.Tk):
         req = self.current
         if req is None or not req.data:
             return {}
-        return build_values(req.data, self._people(req), req.work_type, self._car(req.car))
+        return build_values(req.data, self._people(req), req.work_type, self._car(req.car),
+                            req.materials, req.findings)
 
     # ---------- интерфейс ----------
     def _build_ui(self) -> None:
@@ -305,6 +309,18 @@ class App(tk.Tk):
 
         add = ttk.Frame(tab)
         add.pack(fill="x", side="bottom", pady=(8, 0))
+
+        found = ttk.Frame(tab)
+        found.pack(fill="x", side="bottom", pady=(8, 0))
+        ttk.Label(found, text="Выявлено (для акта обследования, {%акт_выявлено%}):",
+                  style="Field.TLabel").pack(anchor="w")
+        ttk.Label(found, foreground="#555", text=(
+            "Материалы, выделенные серым, идут в таблицу акта. При их добавлении сюда "
+            "дописывается строка — поправьте формулировку при необходимости.")).pack(anchor="w")
+        self.findings = tk.Text(found, height=4, wrap="word", font=("Segoe UI", 10),
+                                relief="solid", borderwidth=1, undo=True)
+        self.findings.pack(fill="x", pady=(2, 0))
+        self.findings.bind("<<Modified>>", self._on_findings_modified)
         ttk.Label(add, text="Добавить материал:").pack(side="left")
         self.add_var = tk.StringVar()
         self.add_combo = ttk.Combobox(add, textvariable=self.add_var, height=20)
@@ -324,11 +340,11 @@ class App(tk.Tk):
     def _set_form_state(self, state: str) -> None:
         for w in self.widgets.values():
             w.configure(state=state)
-        for w in getattr(self, "work_buttons", []) + [
+        for w in getattr(self, "work_buttons", []) + getattr(self, "performer_btns", []) + [
                 getattr(self, "reset_btn", None), getattr(self, "add_btn", None),
                 getattr(self, "add_combo", None), getattr(self, "performer_combo", None),
                 getattr(self, "performer_add_btn", None), getattr(self, "performer_list", None),
-                getattr(self, "car_combo", None)] + getattr(self, "performer_btns", []):
+                getattr(self, "car_combo", None), getattr(self, "findings", None)]:
             if w is not None:
                 w.configure(state=state)
 
@@ -368,6 +384,7 @@ class App(tk.Tk):
         self.car.set(req.car if req else "")
         self._render_materials()
         self._render_performers()
+        self._show_findings()
         if not req:
             self._set_form_state("disabled")
         self._loading_form = False
@@ -478,6 +495,7 @@ class App(tk.Tk):
         req.materials = default_materials(new, self.warehouse)
         req.materials_edited = False
         self._mark_dirty()
+        self._sync_findings()
         self._render_materials()
 
     def _reset_materials(self) -> None:
@@ -490,12 +508,65 @@ class App(tk.Tk):
         req.materials = default_materials(req.work_type, self.warehouse)
         req.materials_edited = False
         self._mark_dirty()
+        self._sync_findings()
         self._render_materials()
 
     def _materials_changed(self) -> None:
         if self.current:
             self.current.materials_edited = True
             self._mark_dirty()
+            self._sync_findings()
+
+    # ---------- «Выявлено» для акта обследования ----------
+    @staticmethod
+    def _finding_line(m: Material) -> str:
+        return f"- неисправно: {m.name}."
+
+    def _sync_findings(self) -> None:
+        """Пока поле не правили вручную, оно собирается из серых материалов заявки.
+        После ручной правки только дописываются строки для новых серых материалов."""
+        req = self.current
+        if req and self._build_findings(req):
+            self._show_findings()
+
+    def _build_findings(self, req: Request) -> bool:
+        """Пересобирает req.findings. True — текст изменился."""
+        survey = [m for m in req.materials if m.survey and m.qty > 0]
+        if not req.findings_edited:
+            text = "\n".join(self._finding_line(m) for m in survey)
+        else:  # ручной текст не трогаем, только дописываем новые материалы
+            text = req.findings.rstrip()
+            for m in survey:
+                if (code_key(m.code) or m.name) not in req.findings_offered:
+                    text = (text + "\n" if text else "") + self._finding_line(m)
+        req.findings_offered |= {code_key(m.code) or m.name for m in survey}
+        changed = text != req.findings
+        req.findings = text
+        return changed
+
+    def _show_findings(self) -> None:
+        req = self.current
+        w = self.findings
+        state = w.cget("state")
+        w.configure(state="normal")
+        w.delete("1.0", "end")
+        w.insert("1.0", req.findings if req else "")
+        w.edit_modified(False)
+        w.edit_reset()
+        w.configure(state=state)
+
+    def _on_findings_modified(self, event) -> None:
+        w = event.widget
+        if not w.edit_modified():
+            return
+        w.edit_modified(False)
+        req = self.current
+        text = w.get("1.0", "end-1c")
+        if self._loading_form or not req or text == req.findings:
+            return
+        req.findings = text
+        req.findings_edited = True
+        self._mark_dirty()
 
     def _filter_catalog(self, event=None) -> None:
         if event is not None and event.keysym in ("Up", "Down", "Return", "Escape", "Tab"):
@@ -558,13 +629,16 @@ class App(tk.Tk):
             self.mat_info.set("Материалы с количеством 0 в отчёт не попадут." if items else "")
 
         frame.columnconfigure(1, weight=1)
-        for c, h in enumerate(["№", "Наименование", "Код", "Ед.", "Количество", ""]):
+        for c, h in enumerate(["№", "Наименование", "Код", "Ед.", "Количество", "", "В акт"]):
             ttk.Label(frame, text=h, style="Field.TLabel").grid(
                 row=0, column=c, sticky="w", padx=4, pady=(0, 4))
         for i, m in enumerate(items, 1):
             ttk.Label(frame, text=str(i)).grid(row=i, column=0, sticky="nw", padx=4, pady=3)
-            ttk.Label(frame, text=m.name, wraplength=380, justify="left").grid(
-                row=i, column=1, sticky="w", padx=4, pady=3)
+            name = tk.Label(frame, text=m.name, wraplength=380, justify="left",
+                            font=("Segoe UI", 9), anchor="w")
+            if m.survey:  # как в каталоге — серым фоном
+                name.configure(background="#d9d9d9")
+            name.grid(row=i, column=1, sticky="we", padx=4, pady=3)
             ttk.Label(frame, text=m.code).grid(row=i, column=2, sticky="w", padx=4)
             ttk.Label(frame, text=m.unit).grid(row=i, column=3, sticky="w", padx=4)
 
@@ -582,6 +656,8 @@ class App(tk.Tk):
             ttk.Button(frame, text="✕", style="Small.TButton",
                        command=lambda m=m: self._remove_material(m)).grid(
                 row=i, column=5, sticky="w", padx=4)
+            if m.survey:
+                ttk.Label(frame, text="акт").grid(row=i, column=6, sticky="w", padx=4)
         frame.canvas.yview_moveto(0)
 
     # ---------- список заявок ----------
@@ -636,6 +712,7 @@ class App(tk.Tk):
                 continue
             req = Request(path, materials=default_materials(DEFAULT_WORK_TYPE, self.warehouse),
                           performers=list(self.last_performers), car=self.last_car)
+            self._build_findings(req)
             self.requests.append(req)
             self._enqueue(req)
         self._refresh_list()
@@ -732,7 +809,8 @@ class App(tk.Tk):
         if out_dir.exists() and any(out_dir.iterdir()) and not messagebox.askyesno(
                 "Отчёт", f"Папка уже есть:\n{out_dir}\n\nПерезаписать документы в ней?"):
             return
-        values = build_values(req.data, self._people(req), req.work_type, self._car(req.car))
+        values = build_values(req.data, self._people(req), req.work_type, self._car(req.car),
+                              used, req.findings)
         self.status.set("Отчёт: формирование…")
         self.jobs.put(("report", {"out_dir": out_dir, "reason": req.data.get("reason", ""),
                                   "materials": used, "values": values}))
@@ -769,6 +847,7 @@ class App(tk.Tk):
             "work_type": req.work_type,
             "performers": req.performers,
             "car": req.car,
+            "findings": req.findings,
             "materials": [asdict(m) for m in req.materials],
         }
         out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

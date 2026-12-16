@@ -51,7 +51,8 @@ class SettingsWindow(tk.Toplevel):
         panes.pack(fill="both", expand=True, padx=10)
 
         # склад
-        left = ttk.LabelFrame(panes, text="Склад", padding=6)
+        left = ttk.LabelFrame(panes, text="Каталог материалов (серые — идут и в акт обследования)",
+                              padding=6)
         self.src_info = tk.StringVar()
         ttk.Label(left, textvariable=self.src_info, foreground="#a05000",
                   wraplength=520).pack(fill="x")
@@ -103,6 +104,7 @@ class SettingsWindow(tk.Toplevel):
             tree.heading(c, text=title)
             tree.column(c, width=width, stretch=(c == "name"),
                         anchor="w" if c == "name" else "center")
+        tree.tag_configure("survey", background="#d9d9d9")  # серые — идут и в акт
         sb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=sb.set)
         tree.pack(side="left", fill="both", expand=True)
@@ -118,22 +120,24 @@ class SettingsWindow(tk.Toplevel):
         if self.app.warehouse:
             self.src_info.set("")
         else:
-            self.src_info.set(f"Склад не загружен (файл шаблоны\\{WAREHOUSE_FILE.name} пуст "
-                              "или не найден). Показаны материалы из старых перечней.")
+            self.src_info.set(f"Каталог не загружен (файл шаблоны\\{WAREHOUSE_FILE.name} пуст "
+                              "или не найден).")
         q = self.query.get().strip().lower()
         self.src_tree.delete(*self.src_tree.get_children())
         for i, m in enumerate(self.source):
             if q and q not in m.name.lower() and q not in m.code.lower():
                 continue
             price = f"{m.price:.2f}".replace(".", ",") if m.price else ""
-            self.src_tree.insert("", "end", iid=str(i), values=(m.code, m.name, m.unit, price))
+            self.src_tree.insert("", "end", iid=str(i), values=(m.code, m.name, m.unit, price),
+                                 tags=("survey",) if m.survey else ())
 
     def _fill_defaults(self, select: int | None = None) -> None:
         self.right_frame.configure(text=f"Стандартный перечень: {self.work_type.get()}")
         self.dst_tree.delete(*self.dst_tree.get_children())
         for i, m in enumerate(self.items):
             self.dst_tree.insert("", "end", iid=str(i),
-                                 values=(m.code, m.name, m.unit, format_qty(m.qty)))
+                                 values=(m.code, m.name, m.unit, format_qty(m.qty)),
+                                 tags=("survey",) if m.survey else ())
         if select is not None and 0 <= select < len(self.items):
             self.dst_tree.selection_set(str(select))
             self.dst_tree.see(str(select))
