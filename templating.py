@@ -86,7 +86,16 @@ CAR_VARS: dict[str, str] = {
 OTHER_VARS: dict[str, str] = {
     "вид_работ": "Вид работ: Установка / Переустановка / Ремонт",
     "дата_отчета": "Дата формирования отчёта, ДД.ММ.ГГГГ",
+    "месяц": "Месяц формирования отчёта в родительном падеже: декабря",
+    "месяц_им": "Месяц формирования отчёта в именительном падеже: декабрь",
+    "месяц_номер": "Номер месяца: 12",
+    "год": "Год формирования отчёта: 2026",
 }
+
+_MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
+               "сентября", "октября", "ноября", "декабря"]
+_MONTHS_NOM = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август",
+               "сентябрь", "октябрь", "ноябрь", "декабрь"]
 
 VAT_RATE = 0.20  # НДС в акте обследования
 
@@ -179,6 +188,16 @@ def _totals(items: list[Material]) -> tuple[str, str, str]:
     return money(total), money(vat), money(round(total + vat, 2))
 
 
+def material_totals(materials: list[Material] | None) -> dict[str, str]:
+    """Итоги {%материалы_итого%}, {%акт_ндс%} и т.д."""
+    used = [m for m in (materials or []) if m.qty > 0]
+    out = {}
+    for prefix, items in (("материалы", used), ("акт", [m for m in used if m.survey])):
+        out[f"{prefix}_итого"], out[f"{prefix}_ндс"], out[f"{prefix}_итого_с_ндс"] = (
+            _totals(items))
+    return out
+
+
 def build_rows(materials: list[Material] | None) -> dict[str, list[dict[str, str]]]:
     """Списки для строк-образцов: префикс → [{часть: значение}]."""
     used = [m for m in (materials or []) if m.qty > 0]
@@ -215,11 +234,12 @@ def build_values(data: dict[str, str], performers, work_type: str, car=None,
         "автомобиль_полностью": car.label if car else "",
         "вид_работ": work_type,
         "дата_отчета": date.today().strftime("%d.%m.%Y"),
+        "месяц": _MONTHS_GEN[date.today().month - 1],
+        "месяц_им": _MONTHS_NOM[date.today().month - 1],
+        "месяц_номер": date.today().strftime("%m"),
+        "год": str(date.today().year),
     })
-    used = [m for m in (materials or []) if m.qty > 0]
-    for prefix, items in (("материалы", used), ("акт", [m for m in used if m.survey])):
-        values[f"{prefix}_итого"], values[f"{prefix}_ндс"], values[f"{prefix}_итого_с_ндс"] = (
-            _totals(items))
+    values.update(material_totals(materials))
     values["акт_выявлено"] = "\n".join(x.rstrip() for x in findings.strip().splitlines())
     for key, var in FIELD_VARS.items():
         values[var] = data.get(key, "")

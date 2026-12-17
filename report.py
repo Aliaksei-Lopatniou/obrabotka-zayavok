@@ -4,12 +4,15 @@
   Шаблон: шаблоны/готовый отчет/отчет_о_работе.doc(x), иначе шаблоны/отчет_о_работе.doc.
 * Остальные файлы папки «шаблоны/готовый отчет» копируются с подстановкой переменных {%…%}.
 """
+import re
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 from materials import Material, TEMPLATES_DIR, format_qty
 from templating import (MAX_PERFORMERS, READY_DIR, WORD_EXT, Office, RenderResult, build_rows,
-                        render_file, render_name, replace_in_word, template_files)
+                        material_totals, render_file, render_name, replace_in_word,
+                        template_files)
 
 TEMPLATE = TEMPLATES_DIR / "отчет_о_работе.doc"
 MAIN_STEM = "отчет_о_работе"
@@ -18,6 +21,13 @@ PLACEHOLDER_AFTER = "использованы материалы:"
 LEGACY_PERFORMER = "{{исполнитель}}"  # старая метка, равна {%исполнитель_фио%}
 ATTACHMENT_NOTE = "Список использованных материалов прилагается."
 
+# Если в акте есть элемент питания, делается второй экземпляр акта с ценой батарейки,
+# по которой 1С выдаёт последнюю в пачке. Актом считается шаблон, имя которого
+# начинается со слова «акт».
+BATTERY_RE = re.compile(r"(?i)элемент\w*\s+питани|батаре|\bCR\d{4}")
+BATTERY_LAST_PRICE = 6.95
+SECOND_ACT_SUFFIX = " (2)"
+
 # Константы Word
 WD_FORMAT_DOCUMENT = 0  # .doc (Word 97–2003)
 WD_FORMAT_PDF = 17
@@ -25,6 +35,7 @@ WD_PAGE_BREAK = 7
 WD_ALIGN_LEFT, WD_ALIGN_CENTER, WD_ALIGN_RIGHT, WD_ALIGN_JUSTIFY = 0, 1, 2, 3
 WD_CELL_ALIGN_VCENTER = 1
 WD_LINE_SINGLE = 0
+WD_LINE_EXACT = 4
 
 
 class ReportError(Exception):
@@ -71,16 +82,37 @@ def build_report_set(out_dir: str | Path, reason: str, materials: list[Material]
             if unknown:
                 result.unknown[dst.name] = unknown
 
+        battery = _battery_variant(materials)
         for src in others:
             rel = src.relative_to(READY_DIR)
-            dst = out_dir / rel.parent / render_name(rel.name, values)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            _copy(src, dst)
-            unknown = render_file(office, src, dst, values, rows)
-            result.files.append(dst)
-            if unknown:
-                result.unknown[str(dst.relative_to(out_dir))] = unknown
+            name = render_name(rel.name, values)
+            jobs = [(name, values, rows)]
+            if battery is not None and _is_act(src):
+                b_values = {**values, **material_totals(battery)}
+                stem, ext = Path(name).stem, Path(name).suffix
+                jobs.append((stem + SECOND_ACT_SUFFIX + ext, b_values, build_rows(battery)))
+            for out_name, vals, rws in jobs:
+                dst = out_dir / rel.parent / out_name
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                _copy(src, dst)
+                unknown = render_file(office, src, dst, vals, rws)
+                result.files.append(dst)
+                if unknown:
+                    result.unknown[str(dst.relative_to(out_dir))] = unknown
     return result
+
+
+def _is_act(p: Path) -> bool:
+    return p.suffix.lower() in WORD_EXT and p.stem.lower().startswith("акт")
+
+
+def _battery_variant(materials: list[Material]) -> list[Material] | None:
+    """Материалы для второго акта: у элемента питания из акта цена последней в пачке.
+    None — элемента питания в акте нет."""
+    if not any(m.survey and m.qty > 0 and BATTERY_RE.search(m.name) for m in materials):
+        return None
+    return [replace(m, price=BATTERY_LAST_PRICE) if m.survey and BATTERY_RE.search(m.name)
+            else replace(m) for m in materials]
 
 
 def _copy(src: Path, dst: Path) -> None:
@@ -122,7 +154,8 @@ def _fill_reason(doc, reason: str) -> None:
     tail.Text = f" {body} {ATTACHMENT_NOTE}" if body else f" {ATTACHMENT_NOTE}"
 
 
-COPIES = 2  # сколько одинаковых таблиц материалов на второй странице
+COPIES = 2  # сколько одинаковых листов с таблицей материалов
+TOP_GAP = 36  # отступ над заголовком листа с материалами, пт
 
 
 def _signers(values: dict[str, str]) -> list[tuple[str, str]]:
@@ -161,16 +194,20 @@ def _append_materials_page(doc, materials: list[Material], vehicle: str = "",
     else:
         sign_lines = []
 
-    title = _new_last_paragraph(doc, "Использованные материалы")
-    _style_paragraph(title, font_name, 14, bold=True, align=WD_ALIGN_CENTER, after=12)
-    title.ParagraphFormat.PageBreakBefore = True  # вторая страница
-
-    for copy in range(COPIES):
+    for copy in range(COPIES):  # каждая копия — на своём листе
+        # отступ сверху — пустой строкой точной высоты: интервал «перед» над первым
+        # абзацем страницы Word иногда не показывает
+        gap = _new_last_paragraph(doc, "")
+        _style_paragraph(gap, font_name, 12, bold=False, align=WD_ALIGN_LEFT, after=0)
+        gap.ParagraphFormat.PageBreakBefore = True
+        gap.ParagraphFormat.LineSpacingRule = WD_LINE_EXACT
+        gap.ParagraphFormat.LineSpacing = TOP_GAP
+        title = _new_last_paragraph(doc, "Использованные материалы")
+        _style_paragraph(title, font_name, 14, bold=True, align=WD_ALIGN_CENTER, after=12)
+        title.ParagraphFormat.LineSpacingRule = WD_LINE_SINGLE
         if vehicle:
             v = _new_last_paragraph(doc, vehicle)
             _style_paragraph(v, font_name, 12, bold=True, align=WD_ALIGN_CENTER, after=6)
-            if copy:
-                v.ParagraphFormat.SpaceBefore = 30
         _add_materials_table(doc, materials, font_name)
         for k, line in enumerate(sign_lines):
             last = _new_last_paragraph(doc, line)
@@ -181,10 +218,6 @@ def _append_materials_page(doc, materials: list[Material], vehicle: str = "",
                 tabs.ClearAll()
                 tabs.Add(260)
                 tabs.Add(400)
-        if copy < COPIES - 1 and not vehicle:
-            gap = _new_last_paragraph(doc, "")
-            _style_paragraph(gap, font_name, 12, bold=False, align=WD_ALIGN_LEFT, after=0)
-            gap.ParagraphFormat.SpaceBefore = 18
 
 
 def _add_materials_table(doc, materials: list[Material], font_name: str) -> None:
