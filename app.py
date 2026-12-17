@@ -10,14 +10,15 @@ from tkinter import filedialog, messagebox, ttk
 
 import pymupdf
 
-from materials import (WORK_TYPES, Material, MaterialsError, catalog, code_key,
-                       default_materials, format_qty, load_warehouse)
+from materials import (WAREHOUSE_FILE, WORK_TYPES, Material, MaterialsError, catalog,
+                       code_key, default_materials, format_qty, is_locked, load_warehouse,
+                       stock_shortages, write_off)
 from cars import CARS_XLSX, Car, load_cars
 from performers import PERFORMERS_XLSX, Performer, load_performers
 from report import ReportError, build_report_set
 from request_parser import FIELDS, parse_request
 from settings_window import SettingsWindow, VariablesWindow
-from templating import build_values
+from templating import Office, build_values
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = APP_DIR / "данные"
@@ -37,6 +38,7 @@ class Request:
     findings: str = ""  # «По результатам обследования выявлено» для акта
     findings_edited: bool = False  # правили вручную — не пересобирать из материалов
     findings_offered: set = field(default_factory=set)  # коды, по которым строка уже была
+    written_off: bool = False  # материалы уже списаны с остатка
     saved: bool = False
 
     @property
@@ -604,6 +606,7 @@ class App(tk.Tk):
         m.qty = max(0.0, round(m.qty + delta * m.step, 4))
         var.set(format_qty(m.qty))
         self._materials_changed()
+        self._update_stock_mark(m)
 
     def _typed_qty(self, m: Material, var: tk.StringVar) -> None:
         try:
@@ -613,6 +616,7 @@ class App(tk.Tk):
         if q >= 0 and q != m.qty:
             m.qty = q
             self._materials_changed()
+            self._update_stock_mark(m)
 
     def _render_materials(self) -> None:
         frame = self.mat_frame
@@ -629,7 +633,9 @@ class App(tk.Tk):
             self.mat_info.set("Материалы с количеством 0 в отчёт не попадут." if items else "")
 
         frame.columnconfigure(1, weight=1)
-        for c, h in enumerate(["№", "Наименование", "Код", "Ед.", "Количество", "", "В акт"]):
+        self._stock_labels = {}
+        for c, h in enumerate(["№", "Наименование", "Код", "Ед.", "Количество", "", "В акт",
+                               "Остаток"]):
             ttk.Label(frame, text=h, style="Field.TLabel").grid(
                 row=0, column=c, sticky="w", padx=4, pady=(0, 4))
         for i, m in enumerate(items, 1):
@@ -658,7 +664,37 @@ class App(tk.Tk):
                 row=i, column=5, sticky="w", padx=4)
             if m.survey:
                 ttk.Label(frame, text="акт").grid(row=i, column=6, sticky="w", padx=4)
+            stock = ttk.Label(frame)
+            stock.grid(row=i, column=7, sticky="w", padx=4)
+            self._stock_labels[id(m)] = (stock, m)
+            self._update_stock_mark(m)
         frame.canvas.yview_moveto(0)
+
+    def _update_stock_mark(self, m: Material) -> None:
+        """Остаток по бухучёту рядом с количеством; красным — если не хватает."""
+        lbl = getattr(self, "_stock_labels", {}).get(id(m), (None,))[0]
+        if lbl is None or not lbl.winfo_exists():
+            return
+        if m.stock is None:
+            lbl.configure(text="—" if not m.code else "нет в каталоге", foreground="#888")
+        elif m.qty > m.stock + 1e-9:
+            lbl.configure(text=f"{format_qty(m.stock)} — не хватает!", foreground="#c00000")
+        else:
+            lbl.configure(text=format_qty(m.stock), foreground="")
+
+    def _refresh_stock(self) -> None:
+        """Перечитывает остатки после списания и обновляет их в заявках."""
+        try:
+            self.warehouse = load_warehouse()
+        except Exception:
+            return
+        self.catalog = catalog(self.warehouse)
+        by_code = {code_key(w.code): w for w in self.warehouse}
+        for r in self.requests:
+            for m in r.materials:
+                w = by_code.get(code_key(m.code)) if m.code else None
+                m.stock = w.stock if w else None
+        self._render_materials()
 
     # ---------- список заявок ----------
     def _refresh_list(self) -> None:
@@ -735,8 +771,17 @@ class App(tk.Tk):
             try:
                 if kind == "parse":
                     self.results.put(("parse", payload, parse_request(str(payload.pdf_path)), None))
-                else:  # отчёт
-                    self.results.put(("report", payload, build_report_set(**payload), None))
+                else:  # отчёт, затем списание с остатка
+                    result = build_report_set(**payload["report"])
+                    notes, wo_error = [], None
+                    if payload["write_off"]:
+                        try:
+                            with Office() as office:
+                                notes = write_off(office.excel, payload["write_off"],
+                                                  payload["title"])
+                        except Exception as exc:
+                            wo_error = exc
+                    self.results.put(("report", payload, (result, notes, wo_error), None))
             except Exception as exc:  # показываем пользователю, не роняем поток
                 self.results.put((kind, payload, None, exc))
             finally:
@@ -800,6 +845,9 @@ class App(tk.Tk):
         if not used and not messagebox.askyesno(
                 "Отчёт", "Список материалов пуст. Сформировать отчёт без материалов?"):
             return
+        deduct = self._ask_write_off(req, used)
+        if deduct is None:
+            return
         parent = filedialog.askdirectory(
             title="Куда сохранить отчёт (будет создана папка «Отчёт …»)",
             initialdir=str(req.pdf_path.parent), mustexist=True)
@@ -812,17 +860,58 @@ class App(tk.Tk):
         values = build_values(req.data, self._people(req), req.work_type, self._car(req.car),
                               used, req.findings)
         self.status.set("Отчёт: формирование…")
-        self.jobs.put(("report", {"out_dir": out_dir, "reason": req.data.get("reason", ""),
-                                  "materials": used, "values": values}))
+        self.jobs.put(("report", {
+            "report": {"out_dir": out_dir, "reason": req.data.get("reason", ""),
+                       "materials": used, "values": values},
+            "write_off": used if deduct else None,
+            "title": req.title,
+            "req": req,
+        }))
         self._update_status()
 
-    def _on_report(self, payload: dict, result, error) -> None:
+    def _ask_write_off(self, req: Request, used: list[Material]) -> bool | None:
+        """Спрашивает о списании с остатка. True — списать, False — не списывать,
+        None — отменить формирование отчёта."""
+        if not used or not WAREHOUSE_FILE.is_file():
+            return False
+        name = WAREHOUSE_FILE.name
+        if req.written_off:
+            ans = messagebox.askyesnocancel(
+                "Списание", "Материалы по этой заявке уже списаны с остатка.\n\n"
+                            "Да — списать ещё раз, Нет — сформировать отчёт без списания.")
+            if ans is None or ans is False:
+                return ans
+        try:
+            fresh = load_warehouse()
+        except Exception as exc:
+            return False if messagebox.askyesno(
+                "Списание", f"Не удалось прочитать {name}:\n{exc}\n\n"
+                            "Сформировать отчёт без списания?") else None
+        short = stock_shortages(used, fresh)
+        if short and not messagebox.askyesno(
+                "Не хватает на остатке",
+                f"По данным бухгалтерского учета ({name}) не хватает:\n\n"
+                + "\n".join(f"• {x}" for x in short)
+                + "\n\nВсё равно сформировать отчёт и списать? Остаток уйдёт в минус.",
+                icon="warning"):
+            return None
+        while is_locked():
+            ans = messagebox.askyesnocancel(
+                "Списание", f"Файл {name} открыт в Excel — списать в него нельзя.\n\n"
+                            "Закройте файл и нажмите «Да».\n"
+                            "«Нет» — сформировать отчёт без списания.", icon="warning")
+            if ans is not True:
+                return ans
+        return True
+
+    def _on_report(self, payload: dict, data, error) -> None:
         if error:
             msg = str(error) if isinstance(error, ReportError) else repr(error)
             self.status.set("Отчёт: ошибка")
             messagebox.showerror("Ошибка формирования отчёта", msg)
             return
-        out_dir = payload["out_dir"]
+        result, notes, wo_error = data
+        out_dir = payload["report"]["out_dir"]
         self.status.set(f"Отчёт сохранён: {out_dir.name} ({len(result.files)} файл.)")
         text = f"Документы сохранены в папку:\n{out_dir}\n\n" + "\n".join(
             f"• {f.relative_to(out_dir)}" for f in result.files)
@@ -830,8 +919,17 @@ class App(tk.Tk):
             text += "\n\nНе заменены неизвестные переменные (опечатка в шаблоне?):\n" + "\n".join(
                 f"• {name}: " + ", ".join("{%" + v + "%}" for v in sorted(vs))
                 for name, vs in result.unknown.items())
+        if payload["write_off"]:
+            if wo_error is not None:
+                msg = str(wo_error) if isinstance(wo_error, MaterialsError) else repr(wo_error)
+                text += f"\n\nМАТЕРИАЛЫ НЕ СПИСАНЫ: {msg}"
+            else:
+                payload["req"].written_off = True
+                text += "\n\nСписано с остатка:\n" + "\n".join(f"• {x}" for x in notes)
+                self._refresh_stock()
+        warn = bool(result.unknown) or wo_error is not None
         if messagebox.askyesno("Отчёт готов", text + "\n\nОткрыть папку?",
-                               icon="warning" if result.unknown else "info"):
+                               icon="warning" if warn else "info"):
             os.startfile(out_dir)
 
     # ---------- сохранение ----------
@@ -848,6 +946,7 @@ class App(tk.Tk):
             "performers": req.performers,
             "car": req.car,
             "findings": req.findings,
+            "written_off": req.written_off,
             "materials": [asdict(m) for m in req.materials],
         }
         out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

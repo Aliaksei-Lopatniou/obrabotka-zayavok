@@ -2,6 +2,7 @@
 import json
 import re
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from pathlib import Path
 
 import openpyxl
@@ -12,6 +13,8 @@ TEMPLATES_DIR = APP_DIR / "шаблоны"
 # которое кроме приложения попадает ещё и в акт технического обследования.
 WAREHOUSE_FILE = TEMPLATES_DIR / "белинкасс материалы.xlsx"
 SETTINGS_FILE = APP_DIR / "настройки.json"
+# Журнал списаний с остатка «По данным бухгалтерского учета»
+WRITE_OFF_LOG = APP_DIR / "данные" / "списания.txt"
 
 # Виды работ. Стандартный перечень для каждого задаётся в программе («Настройки…»)
 # из материалов каталога.
@@ -32,6 +35,7 @@ class Material:
     step: float = 0.0  # шаг кнопок +/−
     price: float = 0.0  # цена со склада, руб. коп.
     survey: bool = False  # выделен в каталоге → идёт и в акт обследования
+    stock: float | None = None  # остаток «По данным бухгалтерского учета: Количество»
 
     def __post_init__(self) -> None:
         # Дробные нормы (0,1 рулона, 0,04 бухты) меняются на свою же величину, остальные — на 1.
@@ -108,6 +112,7 @@ def load_warehouse(path: Path = WAREHOUSE_FILE) -> list[Material]:
         unit_c = next((c for c, t in enumerate(n) if t.startswith("единица")), None)
         price_c = next((c for c, t in enumerate(n) if t.startswith("цена")), None)
         cols = (code_c, name_c, unit_c, price_c)
+        stock_c, _ = _stock_columns(rows, i)
         header_rows.add(i)
         header_rows.add(i + 1)  # строка под-заголовков у объединённых ячеек
         break
@@ -143,9 +148,140 @@ def load_warehouse(path: Path = WAREHOUSE_FILE) -> list[Material]:
         # выделенной считается строка, где залита хоть одна ячейка до колонки цены (обычно «№»)
         last = max(c for c in (code_c, name_c, unit_c, price_c) if c is not None)
         survey = any(_highlighted(cell) for cell in cells[i][:last + 1])
+        stock = _num(get(stock_c)) if stock_c is not None else None
+        if stock_c is not None and stock is None:
+            stock = 0.0  # пустая ячейка остатка — нет на остатке
         items.setdefault(code_key(code), Material(name, code, unit, 0.0, price=price, step=1.0,
-                                                  survey=survey))
+                                                  survey=survey, stock=stock))
     return list(items.values())
+
+
+def _stock_columns(rows: list[list], header: int) -> tuple[int | None, int | None]:
+    """Колонки «Количество» и «Стоимость» под заголовком «По данным бухгалтерского учета»
+    (0-based). Под-заголовки — в той же или следующей строке."""
+    top = [_norm(v) for v in rows[header]]
+    start = next((c for c, t in enumerate(top) if t.startswith("поданнымбухгалтерск")), None)
+    if start is None:
+        return None, None
+    qty_c = cost_c = None
+    for r in (header + 1, header):
+        if r >= len(rows):
+            continue
+        sub = [_norm(v) for v in rows[r]]
+        for c in range(start, len(sub)):
+            if qty_c is None and sub[c].startswith("количеств"):
+                qty_c = c
+            elif cost_c is None and sub[c].startswith("стоимост") and (qty_c is not None):
+                cost_c = c
+        if qty_c is not None:
+            break
+    return qty_c, cost_c
+
+
+def stock_shortages(materials: list[Material],
+                    warehouse: list[Material]) -> list[str]:
+    """Строки предупреждений: чего не хватает на остатке и чего нет в каталоге."""
+    by_code = {code_key(m.code): m for m in warehouse}
+    out = []
+    for m in materials:
+        if m.qty <= 0:
+            continue
+        w = by_code.get(code_key(m.code)) if m.code else None
+        if w is None:
+            out.append(f"{m.name}: нет в каталоге — не будет списан")
+        elif w.stock is not None and m.qty > w.stock + 1e-9:
+            out.append(f"{w.code} {w.name}: нужно {format_qty(m.qty)} {w.unit}, "
+                       f"на остатке {format_qty(w.stock)}")
+    return out
+
+
+def is_locked(path: Path = WAREHOUSE_FILE) -> bool:
+    """Файл открыт в Excel (записать в него нельзя)."""
+    try:
+        with open(path, "r+b"):
+            return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def write_off(excel, materials: list[Material], title: str,
+              path: Path = WAREHOUSE_FILE) -> list[str]:
+    """Вычитает количество материалов из «По данным бухгалтерского учета» (через Excel,
+    оформление файла сохраняется). Стоимость уменьшается на количество × цену, при нуле
+    остатка — обнуляется. Пишет журнал. Возвращает строки «было → стало»."""
+    if not path.is_file():
+        raise MaterialsError(f"Нет файла {path.name}")
+    # строки и колонки — по свежему чтению файла
+    wb_x = openpyxl.load_workbook(path, data_only=True)
+    try:
+        rows_by_sheet = {ws.title: [list(r) for r in ws.iter_rows(values_only=True)]
+                         for ws in wb_x.worksheets}
+    finally:
+        wb_x.close()
+    places: dict[str, tuple[str, int]] = {}  # код → (лист, строка 1-based)
+    cols: dict[str, tuple[int, int | None]] = {}
+    for sheet, rows in rows_by_sheet.items():
+        header = None
+        for i, row in enumerate(rows):
+            n = [_norm(v) for v in row]
+            if any(t.startswith("кодтмц") for t in n) and any(
+                    t.startswith("товарноматериальн") for t in n):
+                header = i
+                code_c = next(c for c, t in enumerate(n) if t.startswith("кодтмц"))
+                break
+        if header is None:
+            continue
+        qty_c, cost_c = _stock_columns(rows, header)
+        if qty_c is None:
+            continue
+        cols[sheet] = (qty_c, cost_c)
+        for i, row in enumerate(rows):
+            if i <= header + 1 or code_c >= len(row):
+                continue
+            code = _code(row[code_c])
+            if code:
+                places.setdefault(code_key(code), (sheet, i + 1))
+    if not cols:
+        raise MaterialsError(f"В файле {path.name} не найдена колонка «Количество» под "
+                             "«По данным бухгалтерского учета».")
+
+    wb = excel.Workbooks.Open(str(path), 0)
+    try:
+        if wb.ReadOnly:
+            raise MaterialsError(f"Файл {path.name} открыт в Excel — закройте его.")
+        log, out = [], []
+        for m in materials:
+            if m.qty <= 0 or not m.code or code_key(m.code) not in places:
+                continue
+            sheet, r = places[code_key(m.code)]
+            qty_c, cost_c = cols[sheet]
+            ws = wb.Worksheets(sheet)
+            q_cell = ws.Cells(r, qty_c + 1)
+            before = _num(q_cell.Value) or 0.0
+            after = round(before - m.qty, 4)
+            q_cell.Value = after
+            if cost_c is not None:
+                c_cell = ws.Cells(r, cost_c + 1)
+                cost = _num(c_cell.Value) or 0.0
+                c_cell.Value = 0 if after == 0 else round(cost - m.qty * m.price, 2)
+            line = (f"{m.code} {m.name}: {format_qty(before)} − {format_qty(m.qty)} = "
+                    f"{format_qty(after)} {m.unit}")
+            out.append(line)
+            log.append(f"{datetime.now():%d.%m.%Y %H:%M}\t{title}\t{m.code}\t{m.name}\t"
+                       f"{format_qty(before)}\t{format_qty(m.qty)}\t{format_qty(after)}")
+        wb.Save()
+    finally:
+        wb.Close(False)
+    if log:
+        WRITE_OFF_LOG.parent.mkdir(exist_ok=True)
+        new = not WRITE_OFF_LOG.is_file()
+        with open(WRITE_OFF_LOG, "a", encoding="utf-8-sig" if new else "utf-8") as f:
+            if new:
+                f.write("дата\tзаявка\tкод\tнаименование\tбыло\tсписано\tстало\n")
+            f.write("\n".join(log) + "\n")
+    return out
 
 
 def _highlighted(cell) -> bool:
@@ -198,7 +334,7 @@ def default_materials(work_type: str, warehouse: list[Material] | None = None) -
         w = by_code.get(code_key(m.code))
         if w:
             m = replace(m, name=w.name, code=w.code, unit=w.unit or m.unit, price=w.price,
-                        survey=w.survey)
+                        survey=w.survey, stock=w.stock)
         out.append(replace(m))
     return out
 
